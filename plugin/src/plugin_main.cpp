@@ -269,6 +269,10 @@ static const wchar_t* EtwPopupStatus(const EtwCapture* cap) {
     if (!cap->HasData() && cap->IsRunning()) {
         return TR(L"\u26a0 ETW \u4e0d\u53ef\u7528\uff0c\u5df2\u56de\u9000\u65e7\u91c7\u96c6\uff0c\u6570\u636e\u53ef\u80fd\u51c6\u786e\u964d\u4f4e");
     }
+    // issue #23：会话在出数据但内核在丢事件——数字偏低却没有任何提示，排查最费劲的就是这里。
+    if (cap->EventsLostValid() && cap->HasRecentEventLoss()) {
+        return TR(L"\u26a0 ETW \u4e22\u4e8b\u4ef6\uff0c\u8fdb\u7a0b\u7f51\u901f\u504f\u4f4e");
+    }
     return nullptr;
 }
 
@@ -1148,7 +1152,7 @@ const wchar_t* CProcessNetPlugin::GetInfo(PluginInfoIndex i) {
     case TMI_DESCRIPTION: return L"Per-process network speed";
     case TMI_AUTHOR: return L"deYangar";
     case TMI_COPYRIGHT: return L"MIT";
-    case TMI_VERSION: return L"1.20.0";
+    case TMI_VERSION: return L"1.20.1";
     case TMI_URL: return L"https://github.com/deYangar/ProcessNetMonitor";
     default: return L"";
     }

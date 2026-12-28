@@ -202,8 +202,10 @@ std::wstring EtwCapture::FindSessionOwners() {
 // ---- diagnostics log (shared read: TM can keep running) ----
 // (已改用 Win32 API 写日志, 见 LogLine: 绕开 CRT FILE* 防第三方 hook 干扰)
 
-void EtwCapture::LogLine(const wchar_t* fmt, ...) {
-    if (!s_debug_logs.load()) return;  // debug logging switch (default off)
+// 日志文件写入（不查开关、不格式化）：调用方负责「[hh:mm:ss] " 前缀与换行。
+// 从 LogLine 里抽出来（issue #23）：周期状态行由 LogPeriodicLocked 持锁格式化成
+// wstring、放锁后再写，且不受 LogLine 那个 2048 宽字符缓冲的截断。
+void EtwCapture::WriteLogBody(const wchar_t* body, size_t len) {
     // 用 Win32 API 写日志 (绕开 CRT FILE* 机制: 第三方注入 hook (如游戏加加 GPP64)
     // 会干扰 CRT 文件状态导致 fwprintf/fputs failfast 崩溃 0xC0040409)
     wchar_t path[MAX_PATH] = L"";
@@ -226,6 +228,22 @@ void EtwCapture::LogLine(const wchar_t* fmt, ...) {
     HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(h, body, (DWORD)(len * sizeof(wchar_t)), &wr, NULL);
+    CloseHandle(h);
+}
+
+// 给已格式化好的周期行加时间戳前缀与换行（LogPeriodicLocked 用，纯字符串操作）
+static void PnmStampLogLine(std::wstring& s) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t pre[16];
+    swprintf_s(pre, 16, L"[%02u:%02u:%02u] ", st.wHour, st.wMinute, st.wSecond);
+    s.insert(0, pre);
+    s += L"\n";
+}
+
+void EtwCapture::LogLine(const wchar_t* fmt, ...) {
+    if (!s_debug_logs.load()) return;  // debug logging switch (default off)
     wchar_t buf[2048];
     SYSTEMTIME st; GetLocalTime(&st);
     int n = _snwprintf_s(buf, 2048, _TRUNCATE, L"[%02u:%02u:%02u] ", st.wHour, st.wMinute, st.wSecond);
@@ -239,9 +257,7 @@ void EtwCapture::LogLine(const wchar_t* fmt, ...) {
     // the formatted body (v1.12.0 regression - log lines were timestamp-only)
     size_t body_len = wcsnlen_s(buf, 2048);
     if (body_len < 2047) _snwprintf_s(buf + body_len, (int)(2048 - body_len), _TRUNCATE, L"\n");
-    DWORD wr = 0;
-    WriteFile(h, buf, (DWORD)(wcsnlen_s(buf, 2048) * sizeof(wchar_t)), &wr, NULL);
-    CloseHandle(h);
+    WriteLogBody(buf, wcsnlen_s(buf, 2048));
 }
 
 // dir: 0=ignore 1=send 2=recv
@@ -459,7 +475,7 @@ EtwCapture::SessionResult EtwCapture::TryStartSession(bool system_logger) {
         EVENT_TRACE_PROPERTIES sp; memset(&sp, 0, sizeof(sp));
         sp.Wnode.BufferSize = sizeof(EVENT_TRACE_PROPERTIES);
         ControlTraceW(session, nullptr, &sp, EVENT_TRACE_CONTROL_STOP);
-        LogLine(L"OpenTrace('%s') failed err=%lu - session stopped", name, GetLastError());
+        LogLine(L"OpenTrace('%s') failed err=%lu - session stopped", name, ::GetLastError());
         return r;
     }
     r.consumer = consumer;
@@ -831,7 +847,10 @@ void EtwCapture::OnEvent(PEVENT_RECORD rec) {
         std::sort(by_age.begin(), by_age.end());
         size_t drop = m_cum.size() - kCumLow;
         if (drop > by_age.size()) drop = by_age.size();
-        for (size_t i = 0; i < drop; i++) m_cum.erase(by_age[i].second);
+        for (size_t i = 0; i < drop; i++) {
+            m_cum.erase(by_age[i].second);
+            m_name_retry_ts.erase(by_age[i].second);   // 预约随条目走，不留在表里
+        }
     }
 
     // protocol split (diagnostics)
@@ -849,6 +868,16 @@ void EtwCapture::OnEvent(PEVENT_RECORD rec) {
 }
 
 // ---- PID 复用防护辅助 ----
+// 微秒单调计时（诊断用：GetStats 持锁时长）。QPC 首次取频率后缓存。
+static ULONGLONG PnmNowUs() {
+    static LARGE_INTEGER freq = { 0 };
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER c; QueryPerformanceCounter(&c);
+    // 先除后乘：c.QuadPart*1e6 在 10MHz 计数、开机十几天后就会溢出有符号 64 位
+    return (ULONGLONG)(c.QuadPart / freq.QuadPart) * 1000000ULL
+         + (ULONGLONG)(c.QuadPart % freq.QuadPart) * 1000000ULL / (ULONGLONG)freq.QuadPart;
+}
+
 // FILETIME → 64 位比较值（进程创建时间是其固有属性，不受运行期时钟调整影响）
 static ULONGLONG FtToUll(const FILETIME& ft) {
     return (ULONGLONG)ft.dwLowDateTime | ((ULONGLONG)ft.dwHighDateTime << 32);
@@ -892,11 +921,16 @@ std::vector<ProcTraffic> EtwCapture::GetStats(double interval_sec) {
     if (interval_sec < 0.05) interval_sec = 0.05;
 
     // 三段式（持锁不做重活）：段1 持锁产出+收集待核对清单 → 段2 放锁
-    // OpenProcess/GetProcessTimes → 段3 再持锁判定换主并重置。
+    // OpenProcess/GetProcessTimes/进程快照 → 段3 再持锁回写名字、判定换主并重置。
     // 段2 期间条目可能被消费线程新增/驱逐（kCumMax），段3 一律 find 不假设存在。
+    // issue #23：名字解析（ProcName → 可能 CreateToolhelp32Snapshot）原先在段1 持
+    // m_mutex 时同步做。OnEvent 每个事件都要这把锁，几千个 "<pid>" 条目的快照一轮
+    // 就把 ETW 消费线程饿死 20 秒、丢数百万事件（本机复现）。现在段1 只收集清单。
     std::vector<DWORD> stamp_reqs;
+    std::vector<DWORD> name_reqs;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
+        ULONGLONG gs_t0 = PnmNowUs();   // 持锁时长（诊断：状态行 gs_max_ms）
         ULONGLONG now = GetTickCount64();
         for (auto& [pid, c] : m_cum) {
             c.idle_rounds++;
@@ -929,16 +963,13 @@ std::vector<ProcTraffic> EtwCapture::GetStats(double interval_sec) {
             if (c.name.empty() || c.name[0] == L'<') {
                 auto rit = m_name_retry_ts.find(pid);
                 if (rit == m_name_retry_ts.end() || now - rit->second > 30000) {
-                    std::wstring try_name = ProcName(pid);
-                    if (try_name.empty() || try_name[0] == L'<') {
-                        m_name_retry_ts[pid] = now;   // failed: back off 30s
-                        if (c.name.empty()) c.name = try_name;  // show "<pid>" for now
-                    } else {
-                        c.name = try_name;            // resolved - durable
-                    }
+                    // 预约本轮：无论段2 解析成败都 30 秒后再试（原来「失败才记」的语义
+                    // 等价——成功后 c.name 有值，不再进这个分支）。结果在段3 回写。
+                    m_name_retry_ts[pid] = now;
+                    name_reqs.push_back(pid);
                 }
             }
-            pt.name = c.name;
+            pt.name = c.name;   // 本轮先用现有名字；段3 回写后同步更新 out（见下）
             pt.exe_path = ProcPath(pid);
             // Keep every process that has ever had traffic - never evict
             // (user request 2026-08-04: drop the idle-removal entirely)
@@ -955,12 +986,36 @@ std::vector<ProcTraffic> EtwCapture::GetStats(double interval_sec) {
                 c.ct_check_tick = now;
             }
         }
-        LogPeriodicLocked();
+        LogPeriodicLocked();   // 只格式化到 m_periodic_lines；文件写入在放锁后（见下）
+        {
+            uint64_t d = PnmNowUs() - gs_t0;
+            if (d > m_gs_hold_us_max) m_gs_hold_us_max = d;
+        }
         (void)now;
     }
+    // 段1.5：放锁写调试日志（CreateFile/WriteFile/CloseHandle 是文件 IO，不持 m_mutex）。
+    // 行里已带时间戳前缀与换行（PnmStampLogLine），直接走 WriteLogBody，不能再过 LogLine。
+    if (s_debug_logs.load()) {
+        std::vector<std::wstring> lines;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            lines.swap(m_periodic_lines);
+        }
+        for (const auto& l : lines) WriteLogBody(l.c_str(), l.size());
+    } else {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_periodic_lines.clear();   // 开关中途关掉：丢掉残留，不留到下次开
+    }
 
-    // 段2：放锁查询（OpenProcess/GetProcessTimes/QueryFullProcessImageName 均为
-    // 纯内核快速调用，但遵守持锁不做重活铁律放锁执行）
+    // 段2：放锁查询（OpenProcess/GetProcessTimes/QueryFullProcessImageName/进程快照均为
+    // 纯内核调用，但遵守持锁不做重活铁律放锁执行）
+    struct NameRsp { DWORD pid; std::wstring name; };
+    std::vector<NameRsp> name_rsps;
+    for (DWORD pid : name_reqs) {
+        NameRsp r{ pid, L"" };
+        r.name = ProcName(pid);
+        name_rsps.push_back(std::move(r));
+    }
     struct StampRsp { DWORD pid; bool ok; ULONGLONG ct; std::wstring path; };
     std::vector<StampRsp> stamp_rsps;
     for (DWORD pid : stamp_reqs) {
@@ -969,9 +1024,25 @@ std::vector<ProcTraffic> EtwCapture::GetStats(double interval_sec) {
         stamp_rsps.push_back(r);
     }
 
-    // 段3：再持锁判定（检测点 C 首见记录在此合并：owner_ct==0 即记录）
-    if (!stamp_rsps.empty()) {
+    // 段3：再持锁回写与判定（检测点 C 首见记录在此合并：owner_ct==0 即记录）
+    if (!name_rsps.empty() || !stamp_rsps.empty()) {
         std::lock_guard<std::mutex> lk(m_mutex);
+        for (auto& r : name_rsps) {
+            auto it = m_cum.find(r.pid);
+            if (it == m_cum.end()) continue;                       // 已被驱逐
+            Cum& c = it->second;
+            if (!(c.name.empty() || c.name[0] == L'<')) continue;  // 别的路径已解析
+            // 段2 期间若该 PID 换主（procstart 钩子 ResetCumLocked 后已缓存新主人的
+            // 名字），以缓存为准，不让段2 的旧结果盖回去。ProcName 本身是实时查询，
+            // 查询时 PID 属于谁就返回谁。
+            std::wstring name = r.name;
+            {
+                std::lock_guard<std::mutex> nlk(m_name_mutex);  // 锁序 m_mutex→m_name_mutex
+                auto cit = m_name_cache.find(r.pid);
+                if (cit != m_name_cache.end()) name = cit->second;
+            }
+            c.name = name;
+        }
         for (auto& r : stamp_rsps) {
             auto it = m_cum.find(r.pid);
             if (it == m_cum.end() || !r.ok) continue;  // 已被驱逐/查询失败：下轮再试
@@ -985,6 +1056,21 @@ std::vector<ProcTraffic> EtwCapture::GetStats(double interval_sec) {
             // owner_ct == r.ct：同一主人，无事
         }
     }
+    // 本轮输出同步新名字：新进程第一次进列表时不先闪一拍 "<pid>"（out 是局部变量，无需锁）
+    for (auto& r : name_rsps) {
+        if (r.name.empty() || r.name[0] == L'<') continue;
+        for (auto& pt : out) {
+            if (pt.pid == r.pid && (pt.name.empty() || pt.name[0] == L'<')) {
+                std::lock_guard<std::mutex> nlk(m_name_mutex);
+                auto cit = m_name_cache.find(r.pid);
+                pt.name = (cit != m_name_cache.end()) ? cit->second : r.name;
+                break;
+            }
+        }
+    }
+    // 段4：放锁读 ETW 会话的 EventsLost（issue #23：此前从未读过，分不清「事件被丢」
+    // 和「内核没给」）。5 秒一次，与调试日志开关无关——悬浮窗提示要用。
+    QueryEventsLost();
     return out;
 }
 
@@ -993,6 +1079,7 @@ std::wstring EtwCapture::ProcName(DWORD pid) {
     auto it = m_name_cache.find(pid);
     if (it != m_name_cache.end()) return it->second;
     std::wstring name;
+    bool gone = false;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (h) {
         wchar_t buf[512]; DWORD n = 512;
@@ -1003,11 +1090,18 @@ std::wstring EtwCapture::ProcName(DWORD pid) {
             m_path_cache[pid] = full;
         }
         CloseHandle(h);
+    } else if (::GetLastError() == ERROR_INVALID_PARAMETER) {   // 必须带 ::：类里有同名成员 GetLastError()
+        // issue #23：内核 CID 表里没有这个 PID = 进程已不存在。Toolhelp 快照枚举的
+        // 也是同一张表，里面同样不会有它。这一步原先对每个 "<pid>" 死条目每 30 秒
+        // 重做一次全系统进程快照（持 m_mutex，本机 5~8 ms/次），几千个条目就把 ETW
+        // 消费线程饿死。
+        gone = true;
     }
-    if (name.empty()) {
+    if (name.empty() && !gone) {
         // Generic fallback via Toolhelp snapshot: covers System (pid 4),
         // Registry, protected/system processes that have no accessible image
-        // path - no hardcoded PID special-casing needed.
+        // path - no hardcoded PID special-casing needed. 进程存在但打不开
+        // (ERROR_ACCESS_DENIED) 或 QueryFullProcessImageName 失败才走到这里。
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             PROCESSENTRY32W pe = { sizeof(pe) };
@@ -1033,6 +1127,38 @@ std::wstring EtwCapture::ProcPath(DWORD pid) {
     auto it = m_path_cache.find(pid);
     if (it != m_path_cache.end()) return it->second;
     return L"";
+}
+
+// 读当前自建会话的 EventsLost（issue #23：此前从未读过，排查时分不清「事件被内核
+// 丢了」和「内核没产生/没投递」）。放锁调用；QUERY 是一次系统调用，5 秒节流；
+// 与调试日志开关无关——悬浮窗提示（HasRecentEventLoss）要用。
+// 用会话名而不是句柄：m_own_session_handle 由消费线程写，这里跨线程读；名字是常量。
+void EtwCapture::QueryEventsLost() {
+    ULONGLONG now = GetTickCount64();
+    if (now - m_lost_query_tick < 5000) return;
+    m_lost_query_tick = now;
+    if (!m_own_session.load()) return;   // 会话没在跑：保留上次数值，不标失效
+    BYTE qb[sizeof(EVENT_TRACE_PROPERTIES) + 128 * sizeof(wchar_t)] = {};
+    auto* qp = (EVENT_TRACE_PROPERTIES*)qb;
+    qp->Wnode.BufferSize = sizeof(qb);
+    const wchar_t* name = m_own_syslogger.load() ? kSessionName : KERNEL_LOGGER_NAMEW;
+    if (ControlTraceW(0, name, qp, EVENT_TRACE_CONTROL_QUERY) != ERROR_SUCCESS) {
+        m_lost_query_ok.store(false);    // 非提权 / 会话刚停：数值不可用
+        return;
+    }
+    m_etw_buffers = qp->NumberOfBuffers;
+    m_etw_free_buffers = qp->FreeBuffers;
+    uint32_t lost = qp->EventsLost;
+    m_lost_query_ok.store(true);
+    uint32_t prev = m_events_lost.exchange(lost);
+    // 增量：正常 lost >= prev；lost < prev = 会话重连后新会话从头计数，把 prev 当 0
+    uint32_t delta = (lost >= prev) ? (lost - prev) : lost;
+    if (delta > 0) {
+        m_lost_grow_tick.store(now);
+        LogLine(L"EVENTS-LOST +%lu (total %lu) buffers=%lu free=%lu - 内核丢事件，进程网速偏低；"
+                L"常见原因：消费线程被阻塞、缓冲区不足",
+                delta, lost, qp->NumberOfBuffers, qp->FreeBuffers);
+    }
 }
 
 // ------------------------------------------------------------
@@ -1066,7 +1192,7 @@ void EtwCapture::RefreshIfaceIpsLocked() {
     auto* head = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
     if (GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, head, &bufsize) != ERROR_SUCCESS) {
         m_phys.refreshed = GetTickCount64();
-        LogLine(L"GetAdaptersAddresses failed err=%lu", GetLastError());
+        LogLine(L"GetAdaptersAddresses failed err=%lu", ::GetLastError());
         return;
     }
     for (IP_ADAPTER_ADDRESSES* ad = head; ad; ad = ad->Next) {
@@ -1105,8 +1231,9 @@ void EtwCapture::RefreshIfaceIpsLocked() {
 }
 
 void EtwCapture::LogPeriodicLocked() {
-    // 日志关闭时整段跳过：m_cum 遍历拼 procs、地址集合格式化只服务
-    // LogLine，拼完也会被 LogLine 的开关挡回——直接白干。
+    // 日志关闭时整段跳过：m_cum 遍历拼 procs、地址集合格式化只服务日志，
+    // 拼完也会被 LogLine 的开关挡回——直接白干。
+    // issue #23 起本函数只格式化（结果进 m_periodic_lines），文件 IO 由 GetStats 放锁后做。
     if (!s_debug_logs.load()) return;
     ULONGLONG tnow = GetTickCount64();
     if (tnow - m_last_log_tick < 5000) return;
@@ -1145,9 +1272,17 @@ void EtwCapture::LogPeriodicLocked() {
     m_samp_filt.clear();
 
     wchar_t pids[512] = L"";
+    // unres 单独走全表：下面 procs 列表拼满 480 字符就 break，不能顺带做统计
+    size_t unresolved = 0;
+    for (auto& [pid, c] : m_cum) {
+        if (c.name.empty() || c.name[0] == L'<') unresolved++;
+    }
     for (auto& [pid, c] : m_cum) {
         wchar_t t[128];
-        swprintf_s(t, 128, L"%.96ls(%lu) ", ProcName(pid).c_str(), pid);
+        // 用条目上已有的名字，不在这里调 ProcName：那会在持锁状态下做进程查询
+        // （OpenProcess / 全系统快照），且绕过了 GetStats 的 30 秒 backoff。
+        const wchar_t* nm = c.name.empty() ? L"?" : c.name.c_str();
+        swprintf_s(t, 128, L"%.96ls(%lu) ", nm, pid);
         if (wcslen(pids) + wcslen(t) >= 480) break;
         wcscat_s(pids, 512, t);
     }
@@ -1167,7 +1302,10 @@ void EtwCapture::LogPeriodicLocked() {
             if (wcslen(sd) + wcslen(t) >= 1500) break;
             wcscat_s(sd, 1600, t);
         }
-        LogLine(L"SHAPES: %s", sd);
+        std::wstring line = L"SHAPES: ";
+        line += sd;
+        PnmStampLogLine(line);
+        m_periodic_lines.push_back(std::move(line));
     }
 
     wchar_t wd[1600] = L"";
@@ -1184,11 +1322,33 @@ void EtwCapture::LogPeriodicLocked() {
 
     wchar_t conn_st[64] = L"";
     GetConnState(conn_st, 64);
-    LogLine(L"conn=%s total=%llu net=%llu filt=%llu kept=%llu cum=%zu phys=[%s] virt=[%s] keptAddrs=[%s] filtAddrs=[%s] procs=%s weird=%s tcpU=%lluB/%lluev tcpD=%lluB/%lluev udpU=%lluB/%lluev udpD=%lluB/%lluev",
+    // lost=：ETW 会话报告的累计丢事件数（QueryEventsLost 每 5 秒读一次，issue #23 前从未读过）；
+    // 括号里是自上一条状态行以来的增量。unres=：名字未解析的条目数（它们每 30 秒重试一次）。
+    {
+        uint32_t lost_now = m_events_lost.load();
+        uint32_t lost_prev = m_lost_at_last_log;
+        m_lost_at_last_log = lost_now;
+        // 4096：各字段上限之和（phys 256 + virt 256 + 两地址集 1024 + procs 512 + weird 1600 + 固定段）
+        // 约 3850，LogLine 的 2048 会截断
+        wchar_t line[4096];
+        int n = _snwprintf_s(line, 4096, _TRUNCATE,
+            L"conn=%s total=%llu net=%llu filt=%llu kept=%llu cum=%zu unres=%zu lost=%lu(+%lu) "
+            L"gs_max_ms=%llu phys=[%s] virt=[%s] keptAddrs=[%s] filtAddrs=[%s] procs=%s weird=%s "
+            L"tcpU=%lluB/%lluev tcpD=%lluB/%lluev udpU=%lluB/%lluev udpD=%lluB/%lluev",
             conn_st, m_ev_total, m_ev_net, m_ev_filt_addr, m_ev_kept,
-            m_cum.size(), phys, virt, sk, sf, pids, wd,
+            m_cum.size(), unresolved,
+            lost_now, m_lost_query_ok ? (lost_now >= lost_prev ? lost_now - lost_prev : lost_now) : 0,
+            (unsigned long long)(m_gs_hold_us_max / 1000),
+            phys, virt, sk, sf, pids, wd,
             m_tcp_send_b, m_tcp_send_ev, m_tcp_recv_b, m_tcp_recv_ev,
             m_udp_send_b, m_udp_send_ev, m_udp_recv_b, m_udp_recv_ev);
+        if (n < 0) n = 0;
+        std::wstring s(line, (size_t)n);
+        if (!m_lost_query_ok) s += L" lost=n/a";
+        PnmStampLogLine(s);
+        m_periodic_lines.push_back(std::move(s));
+    }
+    m_gs_hold_us_max = 0;
     m_tcp_send_ev = 0; m_tcp_send_b = 0;
     m_tcp_recv_ev = 0; m_tcp_recv_b = 0;
     m_udp_send_ev = 0; m_udp_send_b = 0;

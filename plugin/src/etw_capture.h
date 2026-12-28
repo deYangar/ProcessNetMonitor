@@ -40,6 +40,19 @@ public:
         ULONGLONG t = m_last_event_tick.load(std::memory_order_acquire);
         return t != 0 && (GetTickCount64() - t) < 15000;
     }
+    // ETW 会话报告的累计丢事件数（GetStats 放锁段每 5 秒 QUERY 一次；issue #23 前从未读过）。
+    // EventsLostValid() 为 false = 查询失败（非提权 / 会话未起），数值不可用。
+    uint32_t EventsLostTotal() const { return m_events_lost.load(); }
+    bool EventsLostValid() const { return m_lost_query_ok.load(); }
+    // 最近 30 秒内 EventsLost 有增长：悬浮窗状态行据此提示「数据偏低」。
+    bool HasRecentEventLoss() const {
+        ULONGLONG t = m_lost_grow_tick.load();
+        return t != 0 && (GetTickCount64() - t) < 30000;
+    }
+    // 最近一次失败的文字描述（m_error）。⚠ 与 Win32 的 GetLastError() 同名：成员函数
+    // 里写裸 GetLastError() 会解析到这个成员而不是 ::GetLastError()——拿 Win32 错误码
+    // 必须写 ::GetLastError()（2026-12-28 issue #23 施工时发现两处诊断日志因此一直打印
+    // 的是指针低 32 位）。
     const wchar_t* GetLastError() const { return m_error; }
     // Thread-safe snapshots: the consumer thread writes these while the
     // TM/timer threads read them (unsynchronized wchar_t array access across
@@ -177,6 +190,16 @@ private:
     static const ULONGLONG kCtCheckIntervalMs = 10000;
     static const size_t kCtCheckBatch = 32;
 
+    // ---- issue #23：ETW 会话丢事件可观测性 + 持锁时长诊断 ----
+    std::atomic<uint32_t> m_events_lost{0};        // 会话累计 EventsLost（QueryEventsLost 写）
+    std::atomic<bool> m_lost_query_ok{false};      // 最近一次 QUERY 是否成功
+    std::atomic<ULONGLONG> m_lost_grow_tick{0};    // 最近一次 EventsLost 增长的时刻
+    ULONGLONG m_lost_query_tick = 0;               // 节流（GetStats 线程）
+    uint32_t m_lost_at_last_log = 0;               // 上一条状态行时的累计值（m_mutex）
+    ULONG m_etw_buffers = 0, m_etw_free_buffers = 0;   // NumberOfBuffers / FreeBuffers（GetStats 线程）
+    uint64_t m_gs_hold_us_max = 0;                 // 自上一条状态行以来，GetStats 持锁段最长耗时（m_mutex）
+    std::vector<std::wstring> m_periodic_lines;    // LogPeriodicLocked 的格式化结果，放锁后写文件（m_mutex）
+
     // Adapter unicast IPs, split physical vs virtual (TUN/TAP/VPN...) by name.
     // Blacklist semantics: only events whose LOCAL address belongs to a virtual
     // adapter are skipped (dedup against the physical-side copy of the same
@@ -211,7 +234,11 @@ private:
     // 名字/路径缓存（权威值来自核对句柄）。src 仅用于日志（procstart/periodic）。
     void ResetCumLocked(DWORD pid, ULONGLONG new_ct, const wchar_t* src, const std::wstring& new_path);
     void LogLine(const wchar_t* fmt, ...);
+    void WriteLogBody(const wchar_t* body, size_t len);
     void LogPeriodicLocked();
+    // 读当前自建会话的 EventsLost / NumberOfBuffers（放锁调用，5 秒节流；查询失败置
+    // m_lost_query_ok=false）。有增量时置 m_lost_grow_tick 并（调试日志开着时）记一行。
+    void QueryEventsLost();
 
     // Best-effort: find which process(es) hold ETW session/consumer handles
     std::wstring FindSessionOwners();
