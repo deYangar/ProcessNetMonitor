@@ -263,6 +263,10 @@ static void ApplyCrashDump(bool enabled, HWND hint_parent) {
     }
 }
 
+// 插件版本号（宿主 GetInfo(TMI_VERSION) 与调试日志 ENV 行共用）。测试版的后缀只在 tag 上
+// （v1.20.1-test1），DLL 里保持干净的版本号——与 v1.10.0-test1 / v1.11.0-test2 先例一致。
+static const wchar_t kPluginVersion[] = L"1.20.1";
+
 // One-line status for popup/tooltip when ETW cannot own the kernel session
 static const wchar_t* EtwPopupStatus(const EtwCapture* cap) {
     if (!cap) return nullptr;
@@ -972,6 +976,7 @@ void CProcessNetPlugin::StartRefreshTimer() {
     int ms = m_detail.GetRefreshMs();
     if (ms < 100) ms = 100;
     if (ms > 2000) ms = 2000;
+    EtwCapture::SetBuildInfo(kPluginVersion, ms);   // 调试日志 ENV 行：版本 / 刷新间隔设置
     HANDLE h = nullptr;
     if (CreateTimerQueueTimer(&h, nullptr, RefreshTimerProc, this, ms, ms, WT_EXECUTELONGFUNCTION)) {
         m_refresh_timer = h;
@@ -1152,7 +1157,7 @@ const wchar_t* CProcessNetPlugin::GetInfo(PluginInfoIndex i) {
     case TMI_DESCRIPTION: return L"Per-process network speed";
     case TMI_AUTHOR: return L"deYangar";
     case TMI_COPYRIGHT: return L"MIT";
-    case TMI_VERSION: return L"1.20.1";
+    case TMI_VERSION: return kPluginVersion;
     case TMI_URL: return L"https://github.com/deYangar/ProcessNetMonitor";
     default: return L"";
     }

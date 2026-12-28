@@ -76,6 +76,10 @@ public:
     static bool DebugLogs() { return s_debug_logs.load(); }
     static std::atomic<bool> s_debug_logs;
 
+    // 调试日志 ENV 行要写的构建信息：插件版本号与刷新间隔设置（毫秒）。plugin_main 在
+    // 版本已知 / 刷新间隔变化时调；没调过时 ENV 行写 "?"。
+    static void SetBuildInfo(const wchar_t* version, int tick_ms);
+
 private:
     struct ShapeKey {
         uint32_t p1;      // provider GUID Data1 (enough to distinguish our 3 providers)
@@ -199,6 +203,41 @@ private:
     ULONG m_etw_buffers = 0, m_etw_free_buffers = 0;   // NumberOfBuffers / FreeBuffers（GetStats 线程）
     uint64_t m_gs_hold_us_max = 0;                 // 自上一条状态行以来，GetStats 持锁段最长耗时（m_mutex）
     std::vector<std::wstring> m_periodic_lines;    // LogPeriodicLocked 的格式化结果，放锁后写文件（m_mutex）
+
+    // ---- issue #23 后续：调试日志 perf 行 / ENV 行 ----
+    // 回调计时：只在调试日志开着时才取 QPC（每事件 3 次，约 3%；日志关着零成本）。
+    // 只由消费线程在 m_mutex 内写、统计线程在 LogPerfLocked（持锁）读清零。
+    // 样本 = 计入 m_ev_total 的网络事件；进程启动事件单独计 m_ps_*。
+    uint64_t m_t_n = 0;                              // 计时样本数
+    uint64_t m_lat_sum_us = 0, m_lat_max_us = 0;     // 事件时间戳（内核写入，QPC）→ 回调入口
+    uint64_t m_lat_n = 0;                            // 时间戳有效的样本数（TimeStamp<=0 的不计）
+    uint64_t m_wait_sum_us = 0, m_wait_max_us = 0;   // 回调入口 → 拿到 m_mutex
+    uint64_t m_cb_sum_us = 0, m_cb_max_us = 0;       // 回调入口 → 离开（含 wait）
+    // 进程启动事件（OnEvent 开头的 0x3D6FA8D0 分支，在 m_mutex 之外）：次数 / 累计耗时
+    std::atomic<uint64_t> m_ps_n{ 0 }, m_ps_sum_us{ 0 };
+    uint64_t m_ev_v6 = 0;                            // IPv6 网络事件数（m_ev_net 口径）
+    // GetStats 调用间隔（= 刷新节拍的实际间隔）。统计线程自写自读。
+    ULONGLONG m_last_gs_tick = 0;
+    ULONGLONG m_tick_min_ms = 0, m_tick_max_ms = 0;
+    uint32_t m_tick_n = 0;
+    // 物理网卡字节（算 ETW 覆盖率）。候选接口索引由 RefreshIfaceIpsLocked 记录（名字不含
+    // 虚拟关键字、非 loopback；含 Hyper-V vEthernet 这类软件交换机），SampleNicBytes 放锁
+    // 逐个 GetIfEntry2，只累加 HardwareInterface=1 的，避免 vEthernet 与物理网卡重复计数。
+    std::vector<ULONG> m_nic_cand;                   // 候选接口索引（m_mutex）
+    std::map<ULONG, std::pair<uint64_t, uint64_t>> m_nic_acc;   // 硬件接口 → (InOctets, OutOctets) 累计值
+    bool m_nic_ok = false;                           // 最近一次采样是否拿到硬件接口
+    uint64_t m_nic_rx_b = 0, m_nic_tx_b = 0;         // 最新累计（硬件接口求和）
+    uint64_t m_nic_mark_rx = 0, m_nic_mark_tx = 0;   // 上一条 perf 行时的累计
+    ULONGLONG m_nic_mark_tick = 0;
+    // ENV 行：会话层 / 连接状态变化时重建并再输出一次（统计线程独占访问）
+    std::wstring m_env_line, m_env_key;
+    bool m_env_logged = false;
+    void SampleNicBytes();                           // 放锁；GetStats 每拍一次
+    void BuildEnvLine(const std::wstring& key);      // 放锁；含一次进程快照计时（毫秒级）
+    void LogPerfLocked();                            // 持锁；格式化 perf 行到 m_periodic_lines
+    static std::wstring s_build_ver;
+    static int s_build_tick_ms;
+    static std::mutex s_build_mutex;
 
     // Adapter unicast IPs, split physical vs virtual (TUN/TAP/VPN...) by name.
     // Blacklist semantics: only events whose LOCAL address belongs to a virtual

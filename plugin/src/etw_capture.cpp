@@ -13,6 +13,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <netioapi.h>     // MIB_IF_ROW2 / GetIfEntry2（perf 行的网卡字节）
 #include <tdh.h>
 #include <evntprov.h>
 #include <algorithm>
@@ -36,8 +37,34 @@ static const wchar_t kSessionName[] = L"PnmNetTrace";
 static const GUID kSessionGuid =
     { 0xA25E2B05, 0x0B5C, 0x484A, { 0x96, 0xBD, 0x8E, 0xE1, 0xD5, 0x24, 0x44, 0x04 } };
 
+// 会话缓冲参数（TryStartSession 设置；ENV 行原样记录，排查丢事件时要对得上）
+static const ULONG kEtwBufKb = 256, kEtwMinBuf = 4, kEtwMaxBuf = 120, kEtwFlushS = 1;
+
 EtwCapture* EtwCapture::s_self = nullptr;
 std::atomic<bool> EtwCapture::s_debug_logs{ false };
+std::wstring EtwCapture::s_build_ver;
+int EtwCapture::s_build_tick_ms = 0;
+std::mutex EtwCapture::s_build_mutex;
+
+// 绝对 QPC 计数 → 微秒（相对本进程首次调用）。与 PnmNowUs 分开：事件时间戳是内核写的
+// 绝对 QPC 计数（会话 Wnode.ClientContext=1），要先换成同一尺度的微秒才能和回调时刻相减。
+// 先除后乘：c*1e6 在 10MHz 计数、开机十几天后就会溢出有符号 64 位。
+static ULONGLONG PnmQpcToUs(LONGLONG qpc) {
+    static LONGLONG freq = 0, origin = 0;
+    if (freq == 0) {
+        LARGE_INTEGER f, c;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&c);
+        freq = f.QuadPart; origin = c.QuadPart;
+    }
+    LONGLONG d = qpc - origin;
+    if (d <= 0) return 0;
+    return (ULONGLONG)(d / freq) * 1000000ULL + (ULONGLONG)(d % freq) * 1000000ULL / (ULONGLONG)freq;
+}
+static ULONGLONG PnmQpcNowUs() {
+    LARGE_INTEGER c; QueryPerformanceCounter(&c);
+    return PnmQpcToUs(c.QuadPart);
+}
 
 // ---- best-effort ETW session owner detection ----
 // There is no public API mapping an ETW session to its creator process.
@@ -412,7 +439,10 @@ EtwCapture::SessionResult EtwCapture::TryStartSession(bool system_logger) {
     EVENT_TRACE_LOGFILEW lf;
     memset(&lf, 0, sizeof(lf));
     lf.LoggerName = const_cast<LPWSTR>(name);
-    lf.ProcessTraceMode = EVENT_TRACE_REAL_TIME_MODE | PROCESS_TRACE_MODE_EVENT_RECORD;
+    // RAW_TIMESTAMP：保留内核写入的原始 QPC 时间戳（会话 ClientContext=1）。不加这个标志
+    // ETW 会把它换算成系统时间，调试日志 perf 行的 lat= 就没法与回调时刻直接相减。
+    lf.ProcessTraceMode = EVENT_TRACE_REAL_TIME_MODE | PROCESS_TRACE_MODE_EVENT_RECORD
+                        | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     lf.EventRecordCallback = &EtwCapture::Callback;
 
     DWORD nameBytes = (DWORD)((wcslen(name) + 1) * sizeof(wchar_t));
@@ -422,10 +452,10 @@ EtwCapture::SessionResult EtwCapture::TryStartSession(bool system_logger) {
         memset(buf.data(), 0, bufSize);
         p->Wnode.BufferSize = bufSize;
         p->Wnode.ClientContext = 1;     // QPC timestamps
-        p->BufferSize = 256;            // KB
-        p->MinimumBuffers = 4;
-        p->MaximumBuffers = 120;
-        p->FlushTimer = 1;
+        p->BufferSize = kEtwBufKb;      // KB
+        p->MinimumBuffers = kEtwMinBuf;
+        p->MaximumBuffers = kEtwMaxBuf;
+        p->FlushTimer = kEtwFlushS;
         p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE
                        | (system_logger ? EVENT_TRACE_SYSTEM_LOGGER_MODE : 0);
         p->EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS;
@@ -615,6 +645,22 @@ EtwCapture::ShapeInfo& EtwCapture::ResolveShape(PEVENT_RECORD rec, const ShapeKe
 void EtwCapture::OnEvent(PEVENT_RECORD rec) {
     if (m_stop) return;
 
+    // 调试日志开着时才做回调计时（perf 行 lat/wait/cb）：每事件 3 次 QPC，约 3% 开销，
+    // 日志关着零成本。lat = 事件时间戳（内核写入；会话 ClientContext=1 → 绝对 QPC 计数）
+    // → 回调入口。时间戳早于本进程首次 QPC（或不是 QPC）时 ts_us=0，不计入 lat。
+    const bool timing = s_debug_logs.load(std::memory_order_relaxed);
+    ULONGLONG t_enter = 0, lat_us = 0;
+    bool has_lat = false;
+    if (timing) {
+        t_enter = PnmQpcNowUs();
+        LONGLONG ts = rec->EventHeader.TimeStamp.QuadPart;
+        if (ts > 0) {
+            ULONGLONG ts_us = PnmQpcToUs(ts);
+            has_lat = ts_us > 0 && t_enter >= ts_us;
+            lat_us = has_lat ? (t_enter - ts_us) : 0;
+        }
+    }
+
     // --- ProcessStart V4 (MSNT_SystemTrace, opcode 3): cache image name ---
     // VERIFIED layout on Win11 25H2 (64-bit consumer, TDH-decode + hex cross-check):
     //   @0  UniqueProcessKey(8) @8 ProcessId @12 ParentId @16 SessionId
@@ -736,6 +782,12 @@ void EtwCapture::OnEvent(PEVENT_RECORD rec) {
                 ResetCumLocked(pid, 0, L"procstart", L"");
             }
         }
+        // perf 行 ps=：进程启动事件数 / 该分支处理耗时（含 OpenProcess / QueryFullProcessImageName /
+        // 调试日志写入；EDR 环境下 OpenProcess 可能到毫秒级）。在 m_mutex 之外，用 atomic。
+        if (timing) {
+            m_ps_n.fetch_add(1, std::memory_order_relaxed);
+            m_ps_sum_us.fetch_add(PnmQpcNowUs() - t_enter, std::memory_order_relaxed);
+        }
     }
 
     // Fast path: classic NT Kernel Logger events - only TCPIP send/recv
@@ -768,11 +820,33 @@ void EtwCapture::OnEvent(PEVENT_RECORD rec) {
     if (!ud || ulen < 8) return;
 
     std::lock_guard<std::mutex> lk(m_mutex);
+    // cb 守卫声明在函数作用域、lock_guard 之后：任何 return 都先析构它，那时锁还在。
+    // （先前声明在下面 if 块里，出块就析构，只量到拿到锁后的几条语句。）
+    struct CbScope {
+        EtwCapture* self; ULONGLONG t0; bool on;
+        ~CbScope() {
+            if (!on) return;
+            ULONGLONG d = PnmQpcNowUs() - t0;
+            self->m_cb_sum_us += d; if (d > self->m_cb_max_us) self->m_cb_max_us = d;
+        }
+    } cb{ this, t_enter, timing };
+    if (timing) {
+        // wait：回调入口 → 拿到锁（受害者视角；gs_max_ms 是持有者视角）。lat 同批累加。
+        ULONGLONG t_locked = PnmQpcNowUs();
+        ULONGLONG w = t_locked - t_enter;
+        m_wait_sum_us += w; if (w > m_wait_max_us) m_wait_max_us = w;
+        if (has_lat) {
+            m_lat_sum_us += lat_us; if (lat_us > m_lat_max_us) m_lat_max_us = lat_us;
+            m_lat_n++;
+        }
+        m_t_n++;
+    }
     m_ev_total++;
     ShapeInfo& si = ResolveShape(rec, key);
     if (si.dir == 0 || !si.offsets_ok) return;
     if (ulen < si.pid_off + si.pid_len || ulen < si.size_off + si.size_len) return;
     m_ev_net++;
+    if (si.saddr_len == 16 || si.daddr_len == 16) m_ev_v6++;
 
     // Periodic refresh of adapter IP lists
     {
@@ -854,10 +928,12 @@ void EtwCapture::OnEvent(PEVENT_RECORD rec) {
     }
 
     // protocol split (diagnostics)
-    bool is_udp = false;
-    if (key.p1 == 0xbf3a50c5) is_udp = true;                       // classic UdpIp
-    else if (key.p1 == 0x7dd42a49) is_udp = (key.task == 11);      // manifest UDPIP
-    else is_udp = (key.opcode == 26 || key.opcode == 27 || key.opcode == 28 || key.opcode == 29);
+    // 协议只由 provider GUID 决定：9a280ac0 = TcpIp、bf3a50c5 = UdpIp，IPv4 / IPv6 只是 opcode 不同
+    // （TDH OpcodeName 实测，Win11 26300：两个 GUID 下 10/11 = Send/RecvIPV4、26/27 = Send/RecvIPV6）。
+    // 原先对 TcpIp GUID 下 opcode 26~29 的事件判成 UDP，把 IPv6 的 TCP 记进了 udp 分项——总量不分协议
+    // 不受影响，但调试日志的 tcp/udp 分项是错的。
+    bool is_udp = (key.p1 == 0xbf3a50c5);                        // classic UdpIp（v4 + v6）
+    if (key.p1 == 0x7dd42a49) is_udp = (key.task == 11);         // manifest UDPIP
     if (is_udp) {
         if (si.dir == 1) { m_udp_send_ev++; m_udp_send_b += bytes; }
         else             { m_udp_recv_ev++; m_udp_recv_b += bytes; }
@@ -920,6 +996,10 @@ std::vector<ProcTraffic> EtwCapture::GetStats(double interval_sec) {
     std::vector<ProcTraffic> out;
     if (interval_sec < 0.05) interval_sec = 0.05;
 
+    // perf 行 nic=：每拍采样一次（放锁；GetIfEntry2 × 接口数，几十微秒）。放在锁之前，
+    // 是为了让下面 LogPerfLocked 读到的网卡累计与本拍 ETW 字节窗口对齐。
+    SampleNicBytes();
+
     // 三段式（持锁不做重活）：段1 持锁产出+收集待核对清单 → 段2 放锁
     // OpenProcess/GetProcessTimes/进程快照 → 段3 再持锁回写名字、判定换主并重置。
     // 段2 期间条目可能被消费线程新增/驱逐（kCumMax），段3 一律 find 不假设存在。
@@ -932,6 +1012,14 @@ std::vector<ProcTraffic> EtwCapture::GetStats(double interval_sec) {
         std::lock_guard<std::mutex> lk(m_mutex);
         ULONGLONG gs_t0 = PnmNowUs();   // 持锁时长（诊断：状态行 gs_max_ms）
         ULONGLONG now = GetTickCount64();
+        // perf 行 tick=：距上一次 GetStats 的间隔（= 刷新节拍实际间隔；统计线程被卡住时这里直接看出来）
+        if (m_last_gs_tick) {
+            ULONGLONG gap = now - m_last_gs_tick;
+            if (m_tick_n == 0 || gap < m_tick_min_ms) m_tick_min_ms = gap;
+            if (gap > m_tick_max_ms) m_tick_max_ms = gap;
+            m_tick_n++;
+        }
+        m_last_gs_tick = now;
         for (auto& [pid, c] : m_cum) {
             c.idle_rounds++;
 
@@ -1071,6 +1159,15 @@ std::vector<ProcTraffic> EtwCapture::GetStats(double interval_sec) {
     // 段4：放锁读 ETW 会话的 EventsLost（issue #23：此前从未读过，分不清「事件被丢」
     // 和「内核没给」）。5 秒一次，与调试日志开关无关——悬浮窗提示要用。
     QueryEventsLost();
+    // ENV 行：调试日志开着且会话在跑时构建；连接状态 / 会话层变了（key 变）就重建，
+    // 下一条状态行前再输出一次。含一次进程快照计时与会话枚举，放锁。
+    if (s_debug_logs.load() && IsRunning()) {
+        wchar_t cs[64];
+        GetConnState(cs, 64);
+        std::wstring key = cs;
+        key += m_own_syslogger.load() ? L"|L1" : L"|L2";
+        if (key != m_env_key) BuildEnvLine(key);
+    }
     return out;
 }
 
@@ -1179,6 +1276,7 @@ static bool NameHasVirtualKeyword(const std::wstring& lower) {
 void EtwCapture::RefreshIfaceIpsLocked() {
     m_phys.v4.clear(); m_phys.v6.clear();
     m_virt.v4.clear(); m_virt.v6.clear();
+    m_nic_cand.clear();
 
     ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     ULONG bufsize = 0;
@@ -1202,6 +1300,9 @@ void EtwCapture::RefreshIfaceIpsLocked() {
         if (ad->Description) { nm += L" "; nm += ad->Description; }
         for (auto& c : nm) c = (wchar_t)towlower(c);
         bool virt = NameHasVirtualKeyword(nm);
+        // perf 行 nic= 的候选接口：非虚拟（名字判定）。Hyper-V vEthernet 这类软件交换机
+        // 名字里没有虚拟关键字，会进候选；SampleNicBytes 按 HardwareInterface 再筛一遍。
+        if (!virt && ad->IfIndex != 0) m_nic_cand.push_back(ad->IfIndex);
         for (IP_ADAPTER_UNICAST_ADDRESS* ua = ad->FirstUnicastAddress; ua; ua = ua->Next) {
             if (!ua->Address.lpSockaddr) continue;
             if (ua->Address.lpSockaddr->sa_family == AF_INET) {
@@ -1238,6 +1339,12 @@ void EtwCapture::LogPeriodicLocked() {
     ULONGLONG tnow = GetTickCount64();
     if (tnow - m_last_log_tick < 5000) return;
     m_last_log_tick = tnow;
+
+    // ENV 行：构建好后在下一条状态行之前输出一次
+    if (!m_env_line.empty() && !m_env_logged) {
+        m_periodic_lines.push_back(m_env_line);
+        m_env_logged = true;
+    }
 
     wchar_t phys[256] = L"", virt[256] = L"";
     auto fmt4 = [](wchar_t* dst, size_t cap, const std::vector<uint32_t>& v) {
@@ -1293,8 +1400,12 @@ void EtwCapture::LogPeriodicLocked() {
         wchar_t sd[1600] = L"";
         for (auto& [k, si] : m_shapes) {
             if (!si.offsets_ok) continue;
-            if (k.p1 != 0x9a280ac0 && k.p1 != 0x7dd42a49) continue;
-            if (k.opcode != 10 && k.opcode != 11 && k.opcode != 42 && k.opcode != 43) continue;
+            // TcpIp + UdpIp 两个 classic GUID 与 manifest TCPIP；opcode 10/11（v4）26/27（v6，本机
+            // TDH 实测）42/43（老文档里 v6 的值，一并保留）。原先只看 TcpIp 的 10/11/42/43，
+            // IPv6 与 UDP 的形态从没显示过。
+            if (k.p1 != 0x9a280ac0 && k.p1 != 0xbf3a50c5 && k.p1 != 0x7dd42a49) continue;
+            if (k.opcode != 10 && k.opcode != 11 && k.opcode != 26 && k.opcode != 27 &&
+                k.opcode != 42 && k.opcode != 43) continue;
             wchar_t t[200];
             swprintf_s(t, 200, L"{p1=%08x op=%u id=%u dir=%d po=%u so=%u do=%u sl=%u dl=%u} ",
                        k.p1, k.opcode, k.id, si.dir, si.pid_off, si.saddr_off,
@@ -1342,17 +1453,229 @@ void EtwCapture::LogPeriodicLocked() {
             phys, virt, sk, sf, pids, wd,
             m_tcp_send_b, m_tcp_send_ev, m_tcp_recv_b, m_tcp_recv_ev,
             m_udp_send_b, m_udp_send_ev, m_udp_recv_b, m_udp_recv_ev);
-        if (n < 0) n = 0;
+        // _snwprintf_s 配 _TRUNCATE：被截断时内容已写入（NUL 结尾）但返回 -1，不能当失败丢掉
+        if (n < 0 || n > 4096) n = (int)wcsnlen_s(line, 4096);
         std::wstring s(line, (size_t)n);
         if (!m_lost_query_ok) s += L" lost=n/a";
         PnmStampLogLine(s);
         m_periodic_lines.push_back(std::move(s));
     }
+    // perf 行紧跟 conn 行；要用本窗口的 tcp/udp 字节算 ETW 速率，必须在下面清零之前
+    LogPerfLocked();
     m_gs_hold_us_max = 0;
     m_tcp_send_ev = 0; m_tcp_send_b = 0;
     m_tcp_recv_ev = 0; m_tcp_recv_b = 0;
     m_udp_send_ev = 0; m_udp_send_b = 0;
     m_udp_recv_ev = 0; m_udp_recv_b = 0;
+}
+
+void EtwCapture::SetBuildInfo(const wchar_t* version, int tick_ms) {
+    std::lock_guard<std::mutex> lk(s_build_mutex);
+    if (version && version[0]) s_build_ver = version;
+    s_build_tick_ms = tick_ms;
+}
+
+// perf 行 nic=：硬件网卡收发字节累计。GetStats 每拍调一次（锁外）；候选接口索引来自
+// RefreshIfaceIpsLocked（持锁取一份拷贝），逐个 GetIfEntry2（IP Helper，微秒级），
+// 只累加 HardwareInterface=1 的——Hyper-V vEthernet 这类软件交换机的计数与物理网卡重叠。
+void EtwCapture::SampleNicBytes() {
+    std::vector<ULONG> cand;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        cand = m_nic_cand;
+    }
+    std::map<ULONG, std::pair<uint64_t, uint64_t>> acc;
+    for (ULONG idx : cand) {
+        MIB_IF_ROW2 row;
+        memset(&row, 0, sizeof(row));
+        row.InterfaceIndex = idx;
+        if (GetIfEntry2(&row) != NOERROR) continue;                        // 接口已消失
+        if (!row.InterfaceAndOperStatusFlags.HardwareInterface) continue;  // 软件接口
+        acc[idx] = { row.InOctets, row.OutOctets };
+    }
+    std::lock_guard<std::mutex> lk(m_mutex);
+    m_nic_acc.swap(acc);
+    m_nic_ok = !m_nic_acc.empty();
+    if (m_nic_ok) {
+        uint64_t rx = 0, tx = 0;
+        for (auto& [i, v] : m_nic_acc) { rx += v.first; tx += v.second; }
+        m_nic_rx_b = rx; m_nic_tx_b = tx;
+    }
+}
+
+// ENV 行：启动环境一次性记录（系统 / CPU / 提权 / 会话层 / 缓冲参数 / 刷新设置 / 进程快照
+// 基准耗时 / Power Throttling / 系统里的全部 ETW 会话）。key = 连接状态 + 会话层，变了就重建。
+// 放锁调用；全是只读查询，最重的是一次进程快照（本机 5~8 ms，EDR 挂钩下更长——这个数
+// 就是 GetStats 持锁快照风暴的门槛系数）。
+void EtwCapture::BuildEnvLine(const std::wstring& key) {
+    std::wstring ver;
+    int tick_ms = 0;
+    {
+        std::lock_guard<std::mutex> lk(s_build_mutex);
+        ver = s_build_ver; tick_ms = s_build_tick_ms;
+    }
+    // OS 版本（RtlGetVersion 非文档化静态链接目标，动态取）
+    RTL_OSVERSIONINFOW vi = { sizeof(vi) };
+    typedef LONG(WINAPI* PFN_RtlGetVersion)(PRTL_OSVERSIONINFOW);
+    auto rtl = (PFN_RtlGetVersion)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (!rtl || rtl(&vi) != 0) { RTL_OSVERSIONINFOW z = { sizeof(z) }; vi = z; }
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    // CPU 型号（注册表，只读；首尾空白裁掉）
+    std::wstring cpu = L"?";
+    {
+        wchar_t buf[128] = L"";
+        DWORD cb = sizeof(buf);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                         L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, buf, &cb) == ERROR_SUCCESS) {
+            buf[127] = 0;
+            cpu = buf;
+            size_t a = cpu.find_first_not_of(L" \t");
+            size_t b = cpu.find_last_not_of(L" \t");
+            cpu = (a == std::wstring::npos) ? L"?" : cpu.substr(a, b - a + 1);
+        }
+    }
+    // 是否提权（TokenElevation）
+    BOOL elev = FALSE;
+    {
+        HANDLE tok = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+            TOKEN_ELEVATION e; DWORD ret = 0;
+            if (GetTokenInformation(tok, TokenElevation, &e, sizeof(e), &ret)) elev = e.TokenIsElevated;
+            CloseHandle(tok);
+        }
+    }
+    // Power Throttling（Win8+ API，动态取；Win7 没有记 n/a）。ControlMask 位说明进程被节流。
+    std::wstring pt = L"n/a";
+    {
+        typedef BOOL(WINAPI* PFN_GetProcessInformation)(HANDLE, INT, LPVOID, DWORD);
+        auto gpi = (PFN_GetProcessInformation)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessInformation");
+        if (gpi) {
+            PROCESS_POWER_THROTTLING_STATE ps;
+            memset(&ps, 0, sizeof(ps));
+            ps.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+            if (gpi(GetCurrentProcess(), (INT)ProcessPowerThrottling, &ps, sizeof(ps)))
+                pt = L"ctl" + std::to_wstring(ps.ControlMask) + L"/st" + std::to_wstring(ps.StateMask);
+        }
+    }
+    // 进程快照基准耗时
+    ULONGLONG snap_us = 0;
+    {
+        ULONGLONG t0 = PnmNowUs();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        snap_us = PnmNowUs() - t0;
+        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+    }
+    // 系统里的 ETW 会话（QueryAllTraces：提权下列得出；非提权 ERROR_ACCESS_DENIED）
+    std::wstring sessions;
+    {
+        ULONG need = 0;
+        ULONG rc = QueryAllTracesW(nullptr, 0, &need);
+        if (need > 0 && need < 256) {
+            std::vector<std::vector<BYTE>> bufs(need);
+            std::vector<PEVENT_TRACE_PROPERTIES> ptrs(need);
+            for (ULONG i = 0; i < need; i++) {
+                bufs[i].assign(sizeof(EVENT_TRACE_PROPERTIES) + 256 * sizeof(wchar_t), 0);
+                auto* p = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(bufs[i].data());
+                p->Wnode.BufferSize = (ULONG)bufs[i].size();
+                ptrs[i] = p;
+            }
+            ULONG got = 0;
+            rc = QueryAllTracesW(ptrs.data(), need, &got);
+            bool trunc = false;
+            for (ULONG i = 0; rc == ERROR_SUCCESS && i < got; i++) {
+                auto* p = ptrs[i];
+                if (!p->LoggerNameOffset) continue;
+                bufs[i][bufs[i].size() - 1] = 0;   // 名字保证 NUL 结尾
+                bufs[i][bufs[i].size() - 2] = 0;
+                const wchar_t* nm = (const wchar_t*)(bufs[i].data() + p->LoggerNameOffset);
+                // 会话名总长限 600：一台机器几十个会话，不限制会把 ENV 行撑爆
+                if (sessions.size() + wcslen(nm) + 1 > 600) { trunc = true; break; }
+                if (!sessions.empty()) sessions += L",";
+                sessions += nm;
+            }
+            if (trunc) sessions += L",...";
+        }
+        if (sessions.empty())
+            sessions = (rc == ERROR_SUCCESS) ? L"(none)" : L"n/a(err=" + std::to_wstring(rc) + L")";
+    }
+
+    const bool l1 = m_own_syslogger.load();
+    wchar_t line[1024];
+    int n = _snwprintf_s(line, 1024, _TRUNCATE,
+        L"ENV ver=%ls dll=%ubits os=%lu.%lu.%lu cpus=%lu cpu=\"%ls\" elev=%d layer=%ls session=%ls "
+        L"buf=%luKB min=%lu max=%lu flush=%lus tick_set=%dms snap_us=%llu pt=%ls sessions=[%ls]",
+        ver.empty() ? L"?" : ver.c_str(), (unsigned)(sizeof(void*) * 8),
+        vi.dwMajorVersion, vi.dwMinorVersion, vi.dwBuildNumber,
+        (unsigned long)si.dwNumberOfProcessors, cpu.c_str(), elev ? 1 : 0,
+        l1 ? L"L1" : L"L2", l1 ? kSessionName : KERNEL_LOGGER_NAMEW,
+        kEtwBufKb, kEtwMinBuf, kEtwMaxBuf, kEtwFlushS, tick_ms,
+        (unsigned long long)snap_us, pt.c_str(), sessions.c_str());
+    // _snwprintf_s 配 _TRUNCATE：被截断时内容已写入（NUL 结尾）但返回 -1，不能当失败丢掉
+    if (n < 0 || n > 1024) n = (int)wcsnlen_s(line, 1024);
+    std::wstring s(line, (size_t)n);
+    PnmStampLogLine(s);
+    m_env_line = std::move(s);
+    m_env_key = key;
+    m_env_logged = false;
+}
+
+// perf 行：每 5 秒一条，紧跟 conn 行。持锁调用（统计线程）；窗口统计在此读清零。
+//   nic_rx/nic_tx   硬件网卡收发字节速率（含帧头、全部协议；不含回环）
+//   etw_rx/etw_tx   conn 行同窗口的 tcpD+udpD / tcpU+udpU（kept 口径的 payload）
+//   cover_rx        etw_rx / nic_rx：接近 1（本机满速下载实测 0.97~1.07）。只剩零头（issue #23 的
+//                  1/12 ≈ 0.08）就是事件没到——lost= 不涨时只有它能发现「内核没给」。事件比网卡
+//                  晚约一个 lat 到达，流量起止处的窗口会偏一成上下；网卡速率低于 0.1 MB/s 时不算（-1）
+//   lat_us          事件时间戳 → 回调入口。**基线由 FlushTimer 决定**：内核按这个周期刷新
+//                  缓冲区，空闲时事件平均等 1.5 个周期、最多 2 个周期才到消费者（本机实测
+//                  FlushTimer 1s → avg 1.6s / max 2.0~2.5s；3s → avg 4.6s / max 6.0s）。高事件率
+//                  下缓冲区按「满」刷新，lat 反而更小。lat_base = 2×FlushTimer，超过它才是排队
+//   wait_us         回调入口 → 拿到 m_mutex（被统计线程挡了多久）
+//   cb_us           回调入口 → 离开（含 wait；cb-wait 大 = 回调自身慢。会话刚起的前几秒有一次
+//                  TDH 首次解析，单事件可达 ~90 ms，属启动开销）
+//   n               计时样本数   tick_ms  GetStats 间隔 min/max/次数
+//   ps              进程启动事件数/平均处理耗时   v6  IPv6 事件数
+void EtwCapture::LogPerfLocked() {
+    ULONGLONG tnow = GetTickCount64();
+    wchar_t nic[192] = L"nic=n/a";
+    if (m_nic_ok && m_nic_mark_tick && tnow > m_nic_mark_tick &&
+        m_nic_rx_b >= m_nic_mark_rx && m_nic_tx_b >= m_nic_mark_tx) {
+        double sec = (double)(tnow - m_nic_mark_tick) / 1000.0;
+        double rx = (double)(m_nic_rx_b - m_nic_mark_rx) / 1048576.0 / sec;
+        double tx = (double)(m_nic_tx_b - m_nic_mark_tx) / 1048576.0 / sec;
+        double etw_rx = (double)(m_tcp_recv_b + m_udp_recv_b) / 1048576.0 / sec;
+        double etw_tx = (double)(m_tcp_send_b + m_udp_send_b) / 1048576.0 / sec;
+        swprintf_s(nic, 192, L"nic_rx=%.2f nic_tx=%.2f etw_rx=%.2f etw_tx=%.2f MB/s cover_rx=%.3f",
+                   rx, tx, etw_rx, etw_tx, rx > 0.1 ? etw_rx / rx : -1.0);
+    }
+    uint64_t ps_n = m_ps_n.exchange(0), ps_us = m_ps_sum_us.exchange(0);
+    wchar_t line[512];
+    int len = _snwprintf_s(line, 512, _TRUNCATE,
+        L"perf %ls lat_us avg=%.2f max=%llu base=%llu wait_us avg=%.2f max=%llu cb_us avg=%.2f max=%llu n=%llu "
+        L"tick_ms min=%llu max=%llu n=%u ps=%llu/%.1fus v6=%llu",
+        nic,
+        m_lat_n ? (double)m_lat_sum_us / (double)m_lat_n : 0.0, (unsigned long long)m_lat_max_us,
+        (unsigned long long)kEtwFlushS * 2000000ULL,
+        m_t_n ? (double)m_wait_sum_us / (double)m_t_n : 0.0, (unsigned long long)m_wait_max_us,
+        m_t_n ? (double)m_cb_sum_us / (double)m_t_n : 0.0, (unsigned long long)m_cb_max_us,
+        (unsigned long long)m_t_n,
+        (unsigned long long)m_tick_min_ms, (unsigned long long)m_tick_max_ms, (unsigned)m_tick_n,
+        (unsigned long long)ps_n, ps_n ? (double)ps_us / (double)ps_n : 0.0,
+        (unsigned long long)m_ev_v6);
+    if (len < 0 || len > 512) len = (int)wcsnlen_s(line, 512);
+    std::wstring s(line, (size_t)len);
+    PnmStampLogLine(s);
+    m_periodic_lines.push_back(std::move(s));
+
+    m_t_n = 0;
+    m_lat_sum_us = 0; m_lat_max_us = 0; m_lat_n = 0;
+    m_wait_sum_us = 0; m_wait_max_us = 0;
+    m_cb_sum_us = 0; m_cb_max_us = 0;
+    m_tick_min_ms = 0; m_tick_max_ms = 0; m_tick_n = 0;
+    m_ev_v6 = 0;
+    // 基准只在拿到过硬件接口时才立：首拍候选列表可能还空着（接口列表要等首个网络事件才
+    // 刷新），那时累计值是 0，立了基准下一窗口就会把开机以来的全部累计当成 5 秒的量。
+    if (m_nic_ok) { m_nic_mark_rx = m_nic_rx_b; m_nic_mark_tx = m_nic_tx_b; m_nic_mark_tick = tnow; }
 }
 
 bool EtwCapture::SkipByLocalAddr(const BYTE* ud, USHORT ulen, const ShapeInfo& si) {
