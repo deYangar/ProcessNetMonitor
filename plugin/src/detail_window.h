@@ -99,6 +99,13 @@ public:
     // options dialog's OK saves settings once for every switch.
     bool GetCrashDump() const { return m_crash_dump; }
     void SetCrashDump(bool v) { m_crash_dump = v; }
+    // NDIS 支路（桥接虚拟机/转发流量统计，NdisCapture）：开关 + 采样周期/开窗时长（毫秒）。
+    // 改动在运行期生效要重启 TM（会话参数在 Start 时定）；LoadSettings 末尾 SyncNdisConfig。
+    bool GetNdisEnabled() const { return m_ndis_enabled; }
+    void SetNdisEnabled(bool v) { m_ndis_enabled = v; }
+    int GetNdisPeriodMs() const { return m_ndis_period_ms; }
+    int GetNdisWindowMs() const { return m_ndis_window_ms; }
+    void SyncNdisConfig();
 
 
     // History time range (natural-day aligned, local midnight)
@@ -239,6 +246,9 @@ private:
     bool m_history_dirty = true;  // only rebuild history rows when new data arrives
     bool m_debug_logs = false;    // debug logging switch (default OFF; setting: settings.json "debug_logs")
     bool m_crash_dump = true;     // crash dumps switch (default ON; setting: settings.json "crash_dump")
+    bool m_ndis_enabled = true;   // NDIS 支路开关（默认 ON；settings.json "ndis_enabled"）
+    int m_ndis_period_ms = 2000;  // 采样周期（"ndis_period_ms"，500~60000）
+    int m_ndis_window_ms = 200;   // 开窗时长（"ndis_window_ms"，50~period）
     DWORD m_context_menu_pid = 0;
     std::wstring m_context_menu_path;
 

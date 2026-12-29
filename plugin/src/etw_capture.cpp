@@ -43,6 +43,8 @@ static const ULONG kEtwBufKb = 256, kEtwMinBuf = 4, kEtwMaxBuf = 120, kEtwFlushS
 EtwCapture* EtwCapture::s_self = nullptr;
 std::atomic<bool> EtwCapture::s_debug_logs{ false };
 std::wstring EtwCapture::s_build_ver;
+std::wstring EtwCapture::s_ndis_status;
+std::atomic<bool> EtwCapture::s_env_dirty{ false };
 int EtwCapture::s_build_tick_ms = 0;
 std::mutex EtwCapture::s_build_mutex;
 
@@ -1145,7 +1147,7 @@ std::vector<ProcTraffic> EtwCapture::GetStats(double interval_sec) {
         GetConnState(cs, 64);
         std::wstring key = cs;
         key += m_own_syslogger.load() ? L"|L1" : L"|L2";
-        if (key != m_env_key) BuildEnvLine(key);
+        if (key != m_env_key || s_env_dirty.exchange(false)) BuildEnvLine(key);
     }
     return out;
 }
@@ -1448,6 +1450,16 @@ void EtwCapture::LogPeriodicLocked() {
     m_udp_recv_ev = 0; m_udp_recv_b = 0;
 }
 
+// NDIS 支路状态写进 ENV 行（ndis= 字段）；变了就标脏，下次 GetStats 重出一遍 ENV 行
+void EtwCapture::SetNdisStatus(const wchar_t* status) {
+    {
+        std::lock_guard<std::mutex> lk(s_build_mutex);
+        if (s_ndis_status == status) return;
+        s_ndis_status = status;
+    }
+    s_env_dirty.store(true);
+}
+
 void EtwCapture::SetBuildInfo(const wchar_t* version, int tick_ms) {
     std::lock_guard<std::mutex> lk(s_build_mutex);
     if (version && version[0]) s_build_ver = version;
@@ -1580,18 +1592,24 @@ void EtwCapture::BuildEnvLine(const std::wstring& key) {
     }
 
     const bool l1 = m_own_syslogger.load();
-    wchar_t line[1024];
-    int n = _snwprintf_s(line, 1024, _TRUNCATE,
+    std::wstring ndis;
+    {
+        std::lock_guard<std::mutex> lk(s_build_mutex);
+        ndis = s_ndis_status;
+    }
+    wchar_t line[1536];
+    int n = _snwprintf_s(line, 1536, _TRUNCATE,
         L"ENV ver=%ls dll=%ubits os=%lu.%lu.%lu cpus=%lu cpu=\"%ls\" elev=%d layer=%ls session=%ls "
-        L"buf=%luKB min=%lu max=%lu flush=%lus tick_set=%dms snap_us=%llu pt=%ls sessions=[%ls]",
+        L"buf=%luKB min=%lu max=%lu flush=%lus tick_set=%dms snap_us=%llu pt=%ls sessions=[%ls] ndis=%ls",
         ver.empty() ? L"?" : ver.c_str(), (unsigned)(sizeof(void*) * 8),
         vi.dwMajorVersion, vi.dwMinorVersion, vi.dwBuildNumber,
         (unsigned long)si.dwNumberOfProcessors, cpu.c_str(), elev ? 1 : 0,
         l1 ? L"L1" : L"L2", l1 ? kSessionName : KERNEL_LOGGER_NAMEW,
         kEtwBufKb, kEtwMinBuf, kEtwMaxBuf, kEtwFlushS, tick_ms,
-        (unsigned long long)snap_us, pt.c_str(), sessions.c_str());
+        (unsigned long long)snap_us, pt.c_str(), sessions.c_str(),
+        ndis.empty() ? L"?" : ndis.c_str());
     // _snwprintf_s 配 _TRUNCATE：被截断时内容已写入（NUL 结尾）但返回 -1，不能当失败丢掉
-    if (n < 0 || n > 1024) n = (int)wcsnlen_s(line, 1024);
+    if (n < 0 || n > 1536) n = (int)wcsnlen_s(line, 1536);
     std::wstring s(line, (size_t)n);
     PnmStampLogLine(s);
     m_env_line = std::move(s);

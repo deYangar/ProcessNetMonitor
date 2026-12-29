@@ -1401,6 +1401,9 @@ void CDetailWindow::SaveSettings() {
     fprintf(f, "  \"popup_effect\": %d,\n", m_popup_effect);
     fprintf(f, "  \"popup_opacity\": %d,\n", m_popup_opacity);
     fprintf(f, "  \"debug_logs\": %s,\n", m_debug_logs ? "true" : "false");
+    fprintf(f, "  \"ndis_enabled\": %s,\n", m_ndis_enabled ? "true" : "false");
+    fprintf(f, "  \"ndis_period_ms\": %d,\n", m_ndis_period_ms);
+    fprintf(f, "  \"ndis_window_ms\": %d,\n", m_ndis_window_ms);
     fprintf(f, "  \"crash_dump\": %s,\n", m_crash_dump ? "true" : "false");
     // 颜色模式：0=跟随系统 1=深色 2=浅色（详情窗与悬浮提示共享）
     fprintf(f, "  \"color_mode\": %d,\n", s_color_mode);
@@ -1576,6 +1579,33 @@ void CDetailWindow::LoadSettings() {
             }
         }
     }
+    // Parse ndis_enabled / ndis_period_ms / ndis_window_ms (NDIS 支路；默认 开 / 2000 / 200)
+    {
+        size_t pos = json.find("\"ndis_enabled\"");
+        if (pos != std::string::npos) {
+            pos = json.find(':', pos);
+            if (pos != std::string::npos) {
+                std::string sub = json.substr(pos + 1, 16);
+                m_ndis_enabled = (sub.find("false") == std::string::npos);
+            }
+        }
+        pos = json.find("\"ndis_period_ms\"");
+        if (pos != std::string::npos) {
+            pos = json.find(':', pos);
+            if (pos != std::string::npos) {
+                int v = atoi(json.c_str() + pos + 1);
+                if (v >= 500 && v <= 60000) m_ndis_period_ms = v;
+            }
+        }
+        pos = json.find("\"ndis_window_ms\"");
+        if (pos != std::string::npos) {
+            pos = json.find(':', pos);
+            if (pos != std::string::npos) {
+                int v = atoi(json.c_str() + pos + 1);
+                if (v >= 50 && v <= m_ndis_period_ms) m_ndis_window_ms = v;
+            }
+        }
+    }
     // Parse lang (default "auto" = follow TM; otherwise a BCP-47 tag)
     {
         size_t pos = json.find("\"lang\"");
@@ -1652,6 +1682,11 @@ void CDetailWindow::LoadSettings() {
     }
     // Sync debug-log switch to capture backends (called after SetCapture in OnInitialize)
     SyncDebugLogs();
+    SyncNdisConfig();
+}
+
+void CDetailWindow::SyncNdisConfig() {
+    NdisCapture::SetConfig(m_ndis_enabled, m_ndis_period_ms, m_ndis_window_ms, false);
 }
 
 void CDetailWindow::SyncDebugLogs() {

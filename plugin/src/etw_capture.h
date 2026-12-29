@@ -79,6 +79,8 @@ public:
     // 调试日志 ENV 行要写的构建信息：插件版本号与刷新间隔设置（毫秒）。plugin_main 在
     // 版本已知 / 刷新间隔变化时调；没调过时 ENV 行写 "?"。
     static void SetBuildInfo(const wchar_t* version, int tick_ms);
+    // NDIS 支路状态（ENV 行 ndis= 字段），plugin_main 在支路启停后调
+    static void SetNdisStatus(const wchar_t* status);
 
 private:
     struct ShapeKey {
@@ -236,6 +238,8 @@ private:
     void BuildEnvLine(const std::wstring& key);      // 放锁；含一次进程快照计时（毫秒级）
     void LogPerfLocked();                            // 持锁；格式化 perf 行到 m_periodic_lines
     static std::wstring s_build_ver;
+    static std::wstring s_ndis_status;   // ENV 行 ndis= 字段（s_build_mutex）
+    static std::atomic<bool> s_env_dirty; // ndis 状态变过，ENV 行要重出
     static int s_build_tick_ms;
     static std::mutex s_build_mutex;
 

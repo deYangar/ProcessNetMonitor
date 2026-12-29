@@ -32,6 +32,8 @@ static const ULONG kReasonOs       = 0xE0000002;   // Win10 之前：provider �
 static const ULONG kReasonApi      = 0xE0000003;   // EnableTraceEx2 / DisableTraceEx2 取不到
 static const ULONG kReasonSilent   = 0xE0000004;   // provider 连续 10 个窗口不出事件
 
+static const uint8_t kV4MappedPrefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+
 typedef ULONG (WINAPI *PFN_EnableTraceEx2)(TRACEHANDLE, LPCGUID, ULONG, UCHAR, ULONGLONG, ULONGLONG, ULONG,
                                             PENABLE_TRACE_PARAMETERS);
 typedef ULONG (WINAPI *PFN_DisableTraceEx2)(TRACEHANDLE, LPCGUID, ULONG, ULONG);
@@ -492,6 +494,26 @@ std::vector<ProcTraffic> NdisCapture::GetStats() {
         out.push_back(std::move(e));
     }
     return out;
+}
+
+std::wstring NdisCapture::PseudoIpText(DWORD pid) {
+    if (!IsPseudoPid(pid)) return std::wstring();
+    for (auto& d : m_devs) {
+        if (!d.used.load(std::memory_order_acquire) || d.pid.load(std::memory_order_acquire) != 0) continue;
+        if (NdisPseudoPid(d.key) != pid) continue;
+        wchar_t buf[64] = L"";
+        const uint8_t* k = d.key;
+        const bool v4 = memcmp(k, kV4MappedPrefix, 12) == 0;
+        if (v4) {
+            IN_ADDR ia; memcpy(&ia, k + 12, 4);
+            InetNtopW(AF_INET, &ia, buf, 64);
+        } else {
+            IN6_ADDR i6; memcpy(&i6, k, 16);
+            InetNtopW(AF_INET6, &i6, buf, 64);
+        }
+        return buf;
+    }
+    return std::wstring();
 }
 
 std::wstring NdisCapture::ProcName(DWORD pid) {

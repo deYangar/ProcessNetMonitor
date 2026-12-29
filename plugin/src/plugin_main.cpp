@@ -614,6 +614,7 @@ void CProcessNetPlugin::DataRequired() {
                 if (dt2 < 0.1) dt2 = 0.1;
                 m_last_time = n2;
                 auto stats = m_etw_cap.GetStats(dt2);
+                MergeNdisEntries(stats);
                 double su = 0, sd = 0;
                 for (auto& s : stats) { su += s.speed_up; sd += s.speed_down; }
                 // Locked: the popup/detail UI threads read m_cached_stats /
@@ -706,6 +707,7 @@ void CProcessNetPlugin::DataRequired() {
             usesEtw = true;
         }
     }
+    MergeNdisEntries(stats);
     double su = 0, sd = 0;
     for (auto& s : stats) { su += s.speed_up; sd += s.speed_down; }
 
@@ -751,20 +753,29 @@ void CProcessNetPlugin::BuildTooltip(bool etw_active, const std::vector<ProcTraf
     // Copy under the lock, sort+format after: RefreshTick (timer thread)
     // may erase entries concurrently, so raw pointers into m_recent must
     // never escape the critical section (use-after-free -> heap corruption).
-    struct TipRow { std::wstring name; double speed; };
+    struct TipRow { std::wstring name; double speed; DWORD pid; };
     std::vector<TipRow> up_list, down_list;
     {
         EnterCriticalSection(&m_data_lock);
         for (auto& [pid, rp] : m_items[0].m_recent) {
-            if (rp.speed_up > 0.01 || rp.idle_rounds == 0) up_list.push_back({ rp.name, rp.speed_up });
+            if (rp.speed_up > 0.01 || rp.idle_rounds == 0) up_list.push_back({ rp.name, rp.speed_up, pid });
         }
         for (auto& [pid, rp] : m_items[1].m_recent) {
-            if (rp.speed_down > 0.01 || rp.idle_rounds == 0) down_list.push_back({ rp.name, rp.speed_down });
+            if (rp.speed_down > 0.01 || rp.idle_rounds == 0) down_list.push_back({ rp.name, rp.speed_down, pid });
         }
         LeaveCriticalSection(&m_data_lock);
     }
     std::sort(up_list.begin(), up_list.end(), [](const TipRow& a, const TipRow& b) { return a.speed > b.speed; });
     std::sort(down_list.begin(), down_list.end(), [](const TipRow& a, const TipRow& b) { return a.speed > b.speed; });
+
+    // 兜底伪条目（学不到 pid 的桥接设备）名字只带类型，IP 放副行；预算紧张（issue #14）时不加
+    auto tipPseudoIp = [&](const TipRow& r) {
+        if (!NdisCapture::IsPseudoPid(r.pid)) return;
+        std::wstring ip = m_ndis.PseudoIpText(r.pid);
+        if (ip.empty() || wcslen(tip) + ip.size() + 12 > 480) return;
+        swprintf_s(line, 256, L"      %s\n", ip.c_str());
+        TipAppend(tip, line);
+    };
 
     int count = 0;
     for (auto& rp : up_list) {
@@ -772,6 +783,7 @@ void CProcessNetPlugin::BuildTooltip(bool etw_active, const std::vector<ProcTraf
         wchar_t spd[32]; FmtSpeed(rp.speed, spd, 32);
         swprintf_s(line, 256, L"  %-14s %s\n", rp.name.c_str(), spd);
         if (!TipAppend(tip, line)) break;
+        tipPseudoIp(rp);
         count++;
     }
     while (count < 5) { if (!TipAppend(tip, L"  -\n")) break; count++; }
@@ -783,6 +795,7 @@ void CProcessNetPlugin::BuildTooltip(bool etw_active, const std::vector<ProcTraf
         wchar_t spd[32]; FmtSpeed(rp.speed, spd, 32);
         swprintf_s(line, 256, L"  %-14s %s\n", rp.name.c_str(), spd);
         if (!TipAppend(tip, line)) break;
+        tipPseudoIp(rp);
         count++;
     }
     while (count < 5) { if (!TipAppend(tip, L"  -\n")) break; count++; }
@@ -803,6 +816,8 @@ void CProcessNetPlugin::RefreshTick() {
         m_etw_exit_stop_started = false;
         m_etw_exit_stop_done = false;
         m_etw_cap.Start();
+        m_ndis.Start();
+        SyncNdisEnvStatus();
     }
     // Skip overlapping ticks: TimerQueueTimer fires the next callback even
     // when the previous tick is still inside GetStats (syscalls under load).
@@ -816,6 +831,13 @@ void CProcessNetPlugin::RefreshTick() {
 
     // 运行期语言检测：TM 语言或 lang\ 目录变化 → 重载语言表并通知各窗口刷新
     CheckLanguageChange();
+
+    // NDIS 支路状态 → ENV 行（节流 5 秒；支路中途关闭时日志里能看到）
+    {
+        static ULONGLONG s_ndis_env_tick = 0;
+        ULONGLONG nenv = GetTickCount64();
+        if (nenv - s_ndis_env_tick >= 5000) { s_ndis_env_tick = nenv; SyncNdisEnvStatus(); }
+    }
 
     ULONGLONG now = GetTickCount64();
     double dt = (double)(now - m_last_time) / 1000.0;
@@ -843,6 +865,9 @@ void CProcessNetPlugin::RefreshTick() {
 
     // Rolling ~1s speed window (aligned with TM's default 1000ms monitor span)
     ComputeWindowSpeeds(stats);
+
+    // NDIS 支路条目（桥接/转发流量）：speed 已按采样窗口算好，不进滚动窗口；在标题求和之前并入
+    MergeNdisEntries(stats);
 
     double su = 0, sd = 0;
     for (auto& s : stats) { su += s.speed_up; sd += s.speed_down; }
@@ -916,6 +941,38 @@ void CProcessNetPlugin::PopupRefreshFromSnapshot() {
     std::vector<CTooltipPopup::ProcDisplayInfo> procs;
     GetProcessDisplayInfo(procs, snap);
     m_popup.UpdateData(procs, su, sd, EtwPopupStatus(&m_etw_cap));
+}
+
+// NDIS 支路条目并入 stats：同 pid 累加（vmware-vmx.exe 的 NAT 流量 TcpIp 已记在它头上，桥接
+// 流量叠加上去），没有则追加。同一个 pid 可能来自多个 IP 槽（VM 的 v4/v6 各一个），都会并到
+// 同一条。
+void CProcessNetPlugin::MergeNdisEntries(std::vector<ProcTraffic>& stats) {
+    if (!m_ndis.IsRunning()) return;
+    auto nd = m_ndis.GetStats();
+    for (const auto& e : nd) {
+        bool merged = false;
+        for (auto& s : stats) {
+            if (s.pid == e.pid) {
+                s.speed_up += e.speed_up; s.speed_down += e.speed_down;
+                s.bytes_sent += e.bytes_sent; s.bytes_recv += e.bytes_recv;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) stats.push_back(e);
+    }
+}
+
+// ENV 行 ndis= 字段：sampling / off reason=<Win32 或 0xE0 错误码>。RefreshTick 每 5 秒调一次，
+// 支路中途关闭（silent / 会话掉了）也能在日志里看到。
+void CProcessNetPlugin::SyncNdisEnvStatus() {
+    wchar_t buf[64];
+    if (m_ndis.IsRunning()) {
+        swprintf_s(buf, 64, L"sampling p=%dms w=%dms", NdisCapture::PeriodMs(), NdisCapture::WindowMs());
+    } else {
+        swprintf_s(buf, 64, L"off reason=%lu", (unsigned long)m_ndis.DisableReason());
+    }
+    EtwCapture::SetNdisStatus(buf);
 }
 
 void CProcessNetPlugin::ComputeWindowSpeeds(std::vector<ProcTraffic>& stats) {
@@ -1134,6 +1191,7 @@ void CProcessNetPlugin::StopEtwForExit() {
     HANDLE h = (HANDLE)_beginthreadex(nullptr, 0, EtwEarlyStopThread, this, 0, nullptr);
     if (!h) {
         m_etw_cap.Stop();
+        m_ndis.Stop();
         m_etw_exit_stop_done = true;
         m_etw_cap.LogStoppedEarly(GetTickCount64() - t0);
         return;
@@ -1147,6 +1205,7 @@ void CProcessNetPlugin::StopEtwForExit() {
 unsigned __stdcall CProcessNetPlugin::EtwEarlyStopThread(void* param) {
     auto* self = static_cast<CProcessNetPlugin*>(param);
     self->m_etw_cap.Stop();
+    self->m_ndis.Stop();
     self->m_etw_exit_stop_done = true;
     return 0;
 }
@@ -1257,6 +1316,9 @@ void CProcessNetPlugin::InitOnce(const wchar_t* cfg_base) {
 
     m_detail.LoadHistory();
     m_detail.LoadSettings();   // 读取界面语言等设置（lang 字段）
+    // NDIS 支路要等设置读入（ndis_enabled / 采样参数在 LoadSettings 里同步给 NdisCapture）
+    m_ndis.Start();
+    SyncNdisEnvStatus();
     // 崩溃转储开关依赖刚读入的设置：WER 登记写/删必须排在 LoadSettings 之后
     ApplyCrashDump(m_detail.GetCrashDump(), nullptr);
 
@@ -2287,9 +2349,17 @@ static LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         // trace left when dumps are off (issue #20)
         CreateWindowW(L"BUTTON", TR(L"崩溃转储（崩溃时保存内存快照）"),
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            10, 214, 610, 22, hwnd, (HMENU)1026, nullptr, nullptr);
+            10, 214, 300, 22, hwnd, (HMENU)1026, nullptr, nullptr);
         if (CProcessNetPlugin::Instance().m_detail.GetCrashDump())
             SendMessageW(GetDlgItem(hwnd, 1026), BM_SETCHECK, BST_CHECKED, 0);
+
+        // NDIS 支路开关（默认 ON）：桥接到物理网卡的虚拟机 / 驱动转发流量计入统计。
+        // 与崩溃转储同一行右半。运行期切换立即生效（Start/Stop 不需要重启）。
+        CreateWindowW(L"BUTTON", TR(L"统计虚拟机/桥接流量"),
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            320, 214, 300, 22, hwnd, (HMENU)1028, nullptr, nullptr);
+        if (CProcessNetPlugin::Instance().m_detail.GetNdisEnabled())
+            SendMessageW(GetDlgItem(hwnd, 1028), BM_SETCHECK, BST_CHECKED, 0);
 
         // Show/hide the plugin's section in TM's native hover tooltip
         // (issue #9: the plugin already has its own popup/detail window).
@@ -2437,6 +2507,16 @@ static LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if (crash_dump != plugin.m_detail.GetCrashDump()) {
                 plugin.m_detail.SetCrashDump(crash_dump);
                 ApplyCrashDump(crash_dump, hwnd);
+            }
+
+            // NDIS 支路开关：运行期立即启停（设置项已由 SetNdisEnabled 改变，
+            // Start 前再同步一次配置）
+            bool ndis_on = (SendMessageW(GetDlgItem(hwnd, 1028), BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (ndis_on != plugin.m_detail.GetNdisEnabled()) {
+                plugin.m_detail.SetNdisEnabled(ndis_on);
+                plugin.m_detail.SyncNdisConfig();
+                if (ndis_on) plugin.m_ndis.Start(); else plugin.m_ndis.Stop();
+                plugin.SyncNdisEnvStatus();
             }
 
             // Show/hide Up/Down items master switch (issue #9)

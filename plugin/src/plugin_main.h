@@ -4,6 +4,7 @@
 #include "PluginInterface.h"
 #include "capture.h"
 #include "etw_capture.h"
+#include "ndis_capture.h"
 #include "tooltip_popup.h"
 #include "detail_window.h"
 #include "i18n.h"
@@ -114,10 +115,18 @@ public:
     ULONGLONG m_host_tooltip_tick = 0;
     bool m_popup_is_taskbar = false;
     CDetailWindow m_detail;
+    bool m_detail_created = false;
     PacketCapture m_capture;
     EtwCapture m_etw_cap;   // production ETW per-process byte counter (primary when active)
-    bool m_detail_created = false;
-    void StopEtwCapture() { m_etw_cap.Stop(); }
+    // NDIS 层支路：桥接虚拟机 / 驱动转发流量（TcpIp 事件看不见的那部分），产出并入 stats
+    NdisCapture m_ndis;
+    void StopEtwCapture() { m_etw_cap.Stop(); m_ndis.Stop(); }   // 两条支路一起停
+    // 把 NdisCapture 的条目并入 stats：同 pid 累加（vmware-vmx.exe 的 NAT 流量 TcpIp 已记，
+    // 桥接流量叠加在同一进程上），没有则追加。在 ComputeWindowSpeeds 之后、标题求和之前调——
+    // 这些条目的 speed 已在 NdisCapture 内按采样窗口算好。
+    void MergeNdisEntries(std::vector<ProcTraffic>& stats);
+    // ENV 行的 ndis= 字段（调试日志）：支路状态变化时调一次
+    void SyncNdisEnvStatus();
 
     // 退出前先停（issue #20 后续）：盯 TM 主窗口的 WM_CLOSE，赶在 TM 收拾东西之前把 ETW
     // 会话干净停掉。实现和说明见 plugin_main.cpp 的 ExitWatchProc。

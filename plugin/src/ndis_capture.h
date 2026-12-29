@@ -66,6 +66,12 @@ public:
     // period_ms：采样周期；window_ms：开窗时长。continuous：provider 常开
     // （截断过滤器可用时才置 true，否则事件量不可接受）。
     static void SetConfig(bool enabled, int period_ms, int window_ms, bool continuous);
+    static int PeriodMs() { return s_period_ms.load(); }
+    static int WindowMs() { return s_window_ms.load(); }
+    // 伪条目 pid 保留段判断（hover tooltip 副行用）
+    static bool IsPseudoPid(DWORD pid) { return pid >= 0x7E000001u && pid <= 0x7EFFFFFDu; }
+    // 伪条目对应的 IP 文本（"192.168.0.60" / IPv6 原样）；不是伪条目或已淘汰返回空
+    std::wstring PseudoIpText(DWORD pid);
     bool Start();
     void Stop();
     void StopCore();
