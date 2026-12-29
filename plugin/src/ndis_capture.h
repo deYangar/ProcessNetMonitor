@@ -1,0 +1,161 @@
+#pragma once
+// ============================================================
+// NdisCapture - NDIS 层「非本机进程流量」支路。
+// 数据源：ETW provider Microsoft-Windows-NDIS-PacketCapture（GUID
+// {2ED6006E-4729-4609-B423-3EE7BCD678EF}），每包一条 id=1001 事件，带方向
+// （ut:SendPath / ut:ReceivePath 位）、发送进程（Tx 事件的 ProcessId）和整帧。
+// 它能看到 EtwCapture（TcpIp 事件，宿主 socket 层）看不见的流量：桥接到物理
+// 网卡的虚拟机、经驱动注入/转发的包。本模块只把「两端 IP 都不属于宿主」的
+// 包计入产出；宿主 IP 的包 TcpIp 已统计，这里只计数进调试日志，防重复。
+//
+// 归属（2026-12-29 桥接 VM 实测）：Tx 事件的 ProcessId 就是宿主上的 VM 进程
+// （vmware-vmx.exe），每台 VM 一个进程，按 PID 即按 VM；Rx 事件 PID 恒为 4，用 Tx 学到的
+// 「IP -> pid」归属。槽位按 IP 聚合而不是 MAC：VMware 在无线网卡上桥接时做 MAC 改写，
+// VM 的帧在线上用的是宿主网卡的 MAC（ARP 应答 sender MAC = 宿主 MAC、IP = VM 的），
+// MAC 分不出设备；IP 是 VM 自己的。学不到 pid 的 IP 落伪条目。
+//
+// 开销：事件流与网卡包速率 1:1、字节量约为流量的 1.2 倍，不能常驻全开。默认采样
+// 模式：每 period 毫秒开窗 window 毫秒（Enable/DisableTraceEx2），速率按窗口
+// 折算；截断过滤器可用时常驻（Continuous=true），速率即真实累计。
+// 会话 PnmNdisCapture 与 EtwCapture 的 PnmNetTrace 完全独立。
+// ============================================================
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <windows.h>
+#include <evntrace.h>
+#include <evntcons.h>
+#include <string>
+#include <vector>
+#include <array>
+#include <map>
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <cstdint>
+#include "capture.h"
+
+// ---- 纯函数（plugin/tests/ndis_parse_test.cpp 直接链接 ndis_frame.cpp 测）----
+enum class NdisVerdict { Drop, Host, Other };
+struct NdisFrame {
+    bool tx = false;
+    const uint8_t* da = nullptr;      // 指向 frag 内部
+    const uint8_t* sa = nullptr;
+    uint8_t layout = 0;               // 1=802.11 2=以太网 3=802.3+SNAP（诊断用）
+    bool has_ip = false;
+    bool ip6 = false;
+    const uint8_t* sip = nullptr;     // IPv4 4 字节 / IPv6 16 字节
+    const uint8_t* dip = nullptr;
+};
+// host_v4：排序后的 uint32 数组；host_v6：排序后的 16 字节记录（n_v6 条）。
+NdisVerdict NdisClassifyFrame(const uint8_t* frag, uint32_t len, bool tx, NdisFrame& out,
+                              const uint32_t* host_v4, uint32_t n_v4,
+                              const uint8_t* host_v6, uint32_t n_v6);
+// 兜底伪条目的 pid：非 4 倍数（Windows 真实 PID 恒为 4 的倍数），范围 0x7E000001~0x7EFFFFFD。
+DWORD NdisPseudoPid(const uint8_t* key16);
+// IP → 16 字节槽位键（IPv4 存成 v4-mapped）
+void NdisAddrKey(const uint8_t* ip, bool ip6, uint8_t out16[16]);
+// OUI → 设备类型名（i18n），未知返回「桥接设备」。
+const wchar_t* NdisDeviceTypeName(const uint8_t* mac);
+
+class NdisCapture {
+public:
+    NdisCapture() = default;
+    ~NdisCapture();
+    // 设置（settings.json 的 ndis_* 键；LoadSettings 后、Start 前调）。
+    // period_ms：采样周期；window_ms：开窗时长。continuous：provider 常开
+    // （截断过滤器可用时才置 true，否则事件量不可接受）。
+    static void SetConfig(bool enabled, int period_ms, int window_ms, bool continuous);
+    bool Start();
+    void Stop();
+    void StopCore();
+    bool IsRunning() const { return m_running; }
+    // 支路不可用时的原因码（StartTrace 的 Win32 错误码；0 = 正常）。
+    ULONG DisableReason() const { return m_reason; }
+    // 本周期有流量或仍在 idle 保留期内的设备 → ProcTraffic（speed 已算好，bytes 为
+    // 估算累计）。调用方在 ComputeWindowSpeeds 之后、标题求和之前合流：同 pid 累加。
+    std::vector<ProcTraffic> GetStats();
+    // 采样模式下速率每 period 更新一次，所以恒为 false；continuous 模式也为 false
+    // （速率在 GetStats 内按窗口算，不走调用方的滚动窗口）。
+    bool WantsWindowSpeeds() const { return false; }
+
+private:
+    struct Dev {
+        std::atomic<bool> used{ false };                  // 槽位已分配（消费线程写，统计线程读）
+        std::atomic<uint64_t> tx_win{ 0 }, rx_win{ 0 };     // 回调 fetch_add（消费线程）
+        std::atomic<uint64_t> tx_last{ 0 }, rx_last{ 0 };   // 窗口线程 exchange 进来
+        std::atomic<DWORD> pid{ 0 };                        // 0 = 未学到 → 伪条目
+        std::atomic<ULONGLONG> pid_chk{ 0 };                // 上次 OpenProcess 校验时刻
+        std::atomic<uint32_t> last_seen_win{ 0 };           // 最近有流量的窗口序号（淘汰用）
+        uint8_t key[16] = { 0 };                            // 槽位键 = 对端 IP（v4-mapped / v6），分配后不变
+        uint8_t oui_mac[6] = { 0, 0, 0, 0, 0, 0 };          // 最近一帧里桥接设备一侧的 MAC（伪条目起名用）
+        // ---- 统计线程独占 ----
+        uint64_t cum_tx = 0, cum_rx = 0;
+        double ema_tx = 0, ema_rx = 0;
+        uint32_t idle_windows = 0;
+    };
+    static const size_t kMaxDevs = 32;
+    // idle 保留：连续这么多个窗口没流量就不再输出条目（上层 m_recent 另有 30 轮）
+    static const uint32_t kIdleWindowsMax = 5;
+
+    struct NetInfo {
+        std::vector<uint32_t> ifidx;        // 硬件接口 IfIndex（≤16，线性查）
+        std::vector<uint32_t> v4;           // 宿主单播 IPv4，排序
+        std::vector<uint8_t> v6;            // 宿主单播 IPv6（16 字节/条），排序
+    };
+
+    void ConsumerLoop();
+    void WindowLoop();
+    bool RefreshNetInfo();                                  // 窗口线程：重建 m_net（旧版本延迟释放）
+    void LogLine(const wchar_t* fmt, ...);
+    static void WINAPI Callback(PEVENT_RECORD rec);
+    static NdisCapture* s_self;
+    void OnEvent(PEVENT_RECORD rec);
+    Dev* FindOrCreateDev(const uint8_t* key16);             // 消费线程独占               // 消费线程独占
+    bool ResolveOffsets(PEVENT_RECORD rec);                 // TDH 一次性取 id=1001 的属性偏移
+    std::wstring ProcName(DWORD pid);
+    std::wstring ProcPath(DWORD pid);
+    ULONG QueryLost();
+    void PublishWindow(DWORD win_ms);                       // 窗口线程：*_win → *_last，seq++
+
+    std::atomic<bool> m_running{ false };
+    std::atomic<bool> m_stop{ false };
+    std::atomic<bool> m_stopping{ false };
+    std::atomic<ULONG> m_reason{ 0 };                       // 支路关闭原因（0 = 正常）
+    std::thread m_consumer, m_window;
+    HANDLE m_wake = nullptr;                                // 手动复位，Stop 置位
+    TRACEHANDLE m_session = 0;
+    std::atomic<TRACEHANDLE> m_consumer_handle{ INVALID_PROCESSTRACE_HANDLE };
+
+    // ---- 配置（Start 前设置）----
+    static std::atomic<bool> s_enabled;
+    static std::atomic<int> s_period_ms, s_window_ms;
+    static std::atomic<bool> s_continuous;
+    // provider 不出事件（连续 kSilentWindows 个窗口事件计数不增长）→ 支路关闭
+    static const uint32_t kSilentWindows = 10;
+
+    // ---- 回调计数（原子，日志用）----
+    std::atomic<uint64_t> m_ev_total{ 0 };          // 到达回调的 1001 事件
+    std::atomic<uint64_t> m_ev_other{ 0 };          // 计入 other 的包
+    std::atomic<uint64_t> m_host_tx{ 0 }, m_host_rx{ 0 };
+    std::atomic<uint64_t> m_drop_if{ 0 }, m_drop_mc{ 0 }, m_drop_parse{ 0 };
+    std::atomic<uint32_t> m_lay[3]{ { 0 }, { 0 }, { 0 } };   // layout 802.11 / 以太网 / 802.3+SNAP 命中数
+    std::atomic<uint64_t> m_ev_at_win{ 0 };         // 上一窗口结束时的 m_ev_total（silent 判定）
+
+    std::atomic<NetInfo*> m_net{ nullptr };
+    std::vector<NetInfo*> m_net_retired;           // 窗口线程：待删的旧版本
+    std::vector<ULONGLONG> m_net_retired_tick;
+    ULONGLONG m_net_refresh_tick = 0;              // 窗口线程
+    ULONGLONG m_last_lost = 0;                     // 窗口线程
+    ULONGLONG m_last_log_tick = 0;                 // 窗口线程
+    DWORD m_win_ms = 0;                            // 窗口线程写，统计线程读（窗口实际时长 ms）
+    uint32_t m_consumed_win = 0;                   // 统计线程已处理的窗口序号
+    // TDH 解析出的 id=1001 属性偏移（消费线程首次事件时解析一次）
+    int m_off_ifidx = -1, m_off_size = -1, m_off_frag = -1;
+    Dev m_devs[kMaxDevs];
+    std::atomic<uint32_t> m_win_seq{ 0 };          // 窗口线程 PublishWindow 时 +1
+    std::atomic<uint32_t> m_win_invalid{ 0 };      // 窗口内 EventsLost 增量 >0 的那个窗口序号
+    std::atomic<uint32_t> m_silent_windows{ 0 };   // 连续无事件窗口数
+    mutable std::mutex m_name_mutex;
+    std::map<DWORD, std::wstring> m_name_cache, m_path_cache;   // 进程名/路径缓存（统计线程）
+};

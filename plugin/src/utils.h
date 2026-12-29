@@ -56,6 +56,35 @@ inline bool PNM_GetDebugDir(wchar_t* buf, size_t cap) {
     return true;
 }
 
+// 把一行已格式化好的正文追加到 etw_capture.log（含 8MB 轮转）。EtwCapture 与 NdisCapture 共用，
+// 两边都写同一个文件，日志里时间线是连贯的。纯 Win32（原因见 EtwCapture::LogLine 上方注释）。
+inline void PnmAppendEtwLog(const wchar_t* body, size_t len) {
+    if (!body || !len) return;
+    wchar_t path[MAX_PATH] = L"";
+    if (!PNM_GetDebugDir(path, MAX_PATH)) return;
+    wcscat_s(path, L"\\etw_capture.log");
+    // Rotation: cap at 8MB (this log grew to 43MB on the reporter's machine).
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) {
+            ULARGE_INTEGER sz{ fad.nFileSizeLow, fad.nFileSizeHigh };
+            if (sz.QuadPart > 8ULL * 1024 * 1024) {
+                wchar_t bak[MAX_PATH] = L"";
+                wcsncpy_s(bak, path, _TRUNCATE);
+                wcscat_s(bak, L".bak");
+                DeleteFileW(bak);
+                MoveFileW(path, bak);
+            }
+        }
+    }
+    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(h, body, (DWORD)(len * sizeof(wchar_t)), &wr, NULL);
+    CloseHandle(h);
+}
+
 // Posted to popup/detail windows from the refresh timer thread: the window
 // then pulls the latest snapshot on ITS OWN (UI) thread - never touch window
 // members (std::vector etc.) from another thread (heap corruption risk).

@@ -1,0 +1,532 @@
+#include "ndis_capture.h"
+#include "etw_capture.h"     // EtwCapture::DebugLogs()（日志总开关）
+#include "utils.h"           // PnmAppendEtwLog / PNM_GetOSBuild / g_pnm_exit_threads_dead
+#include "i18n.h"
+#include <evntrace.h>
+#include <evntcons.h>
+#include <tdh.h>
+#include <evntprov.h>
+#include <map>
+#include <algorithm>
+#include <cstdarg>
+#include <cwchar>
+#include <tlhelp32.h>
+
+// ============================================================
+// 常量
+// ============================================================
+static const wchar_t kSessionName[] = L"PnmNdisCapture";
+static const GUID kSessionGuid = { 0x5B2F7C41, 0x9A3D, 0x4E77, { 0xB1, 0x25, 0x6C, 0xE8, 0x3A, 0x92, 0x4D, 0x57 } };
+// Microsoft-Windows-NDIS-PacketCapture（logman query providers 查到的真实 GUID；
+// 常被引用的 {EDD08927-…} enable 成功但 0 事件）
+static const GUID kProviderGuid = { 0x2ED6006E, 0x4729, 0x4609, { 0xB4, 0x23, 0x3E, 0xE7, 0xBC, 0xD6, 0x78, 0xEF } };
+// MatchAny 必须含方向位，否则 provider 不激活、一个事件都不出（2026-12-29 二分实测）：
+// ut:SendPath=0x100000000 / ut:ReceivePath=0x200000000。上下行都要 → 两位都开。
+// Rx 路径必带等量 id=1002 元数据事件（关键字滤不掉），回调里按 id 丢。
+static const ULONGLONG kKeywordBoth = 0x0000000300000000ULL;
+static const UCHAR kLevel = 5;
+
+// 支路关闭原因码（DisableReason）：Win32 错误码之外的自定义区间
+static const ULONG kReasonDisabled = 0xE0000001;   // 设置里关了
+static const ULONG kReasonOs       = 0xE0000002;   // Win10 之前：provider 行为未验证，默认关
+static const ULONG kReasonApi      = 0xE0000003;   // EnableTraceEx2 / DisableTraceEx2 取不到
+static const ULONG kReasonSilent   = 0xE0000004;   // provider 连续 10 个窗口不出事件
+
+typedef ULONG (WINAPI *PFN_EnableTraceEx2)(TRACEHANDLE, LPCGUID, ULONG, UCHAR, ULONGLONG, ULONGLONG, ULONG,
+                                            PENABLE_TRACE_PARAMETERS);
+typedef ULONG (WINAPI *PFN_DisableTraceEx2)(TRACEHANDLE, LPCGUID, ULONG, ULONG);
+
+NdisCapture* NdisCapture::s_self = nullptr;
+std::atomic<bool> NdisCapture::s_enabled{ true };
+std::atomic<int> NdisCapture::s_period_ms{ 2000 };
+std::atomic<int> NdisCapture::s_window_ms{ 200 };
+std::atomic<bool> NdisCapture::s_continuous{ false };
+
+void NdisCapture::SetConfig(bool enabled, int period_ms, int window_ms, bool continuous) {
+    s_enabled.store(enabled);
+    if (period_ms >= 500 && period_ms <= 60000) s_period_ms.store(period_ms);
+    if (window_ms >= 50 && window_ms <= period_ms) s_window_ms.store(window_ms);
+    s_continuous.store(continuous);
+}
+
+// ============================================================
+// 设备类型名（纯函数 NdisClassifyFrame / NdisPseudoPid / NdisAddrKey 在 ndis_frame.cpp）
+// ============================================================
+const wchar_t* NdisDeviceTypeName(const uint8_t* mac) {
+    if (!mac) return TR(L"桥接设备");
+    struct Oui { uint8_t b0, b1, b2; const wchar_t* name; };
+    static const Oui table[] = {
+        { 0x00, 0x0C, 0x29, L"虚拟机 (VMware)" }, { 0x00, 0x50, 0x56, L"虚拟机 (VMware)" },
+        { 0x00, 0x15, 0x5D, L"虚拟机 (Hyper-V)" }, { 0x0A, 0x00, 0x27, L"虚拟机 (VirtualBox)" },
+        { 0x52, 0x54, 0x00, L"虚拟机 (QEMU/KVM)" }, { 0x00, 0x1C, 0x42, L"虚拟机 (Parallels)" },
+        { 0x00, 0x16, 0x3E, L"虚拟机 (Xen)" },
+    };
+    for (const auto& o : table)
+        if (mac[0] == o.b0 && mac[1] == o.b1 && mac[2] == o.b2) return TR(o.name);
+    return TR(L"桥接设备");
+}
+
+// ============================================================
+// 日志（与 EtwCapture 同一文件 etw_capture.log，同一开关）
+// ============================================================
+void NdisCapture::LogLine(const wchar_t* fmt, ...) {
+    if (!EtwCapture::DebugLogs()) return;
+    wchar_t buf[1024];
+    SYSTEMTIME st; GetLocalTime(&st);
+    int n = _snwprintf_s(buf, 1024, _TRUNCATE, L"[%02u:%02u:%02u] ", st.wHour, st.wMinute, st.wSecond);
+    if (n < 0) n = 0;
+    if (n < 1024) {
+        va_list ap; va_start(ap, fmt);
+        _vsnwprintf_s(buf + n, 1024 - n, _TRUNCATE, fmt, ap);
+        va_end(ap);
+    }
+    size_t body_len = wcsnlen_s(buf, 1024);
+    if (body_len < 1023) _snwprintf_s(buf + body_len, (int)(1024 - body_len), _TRUNCATE, L"\n");
+    PnmAppendEtwLog(buf, wcsnlen_s(buf, 1024));
+}
+
+// ============================================================
+// 生命周期
+// ============================================================
+NdisCapture::~NdisCapture() { Stop(); }
+
+bool NdisCapture::Start() {
+    if (m_running) return true;
+    if (!s_enabled.load()) { m_reason.store(kReasonDisabled); return false; }
+    DWORD build = 0;
+    if (!PNM_GetOSBuild(build) || build < 10240) { m_reason.store(kReasonOs); return false; }
+    HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+    auto enable = adv ? (PFN_EnableTraceEx2)GetProcAddress(adv, "EnableTraceEx2") : nullptr;
+    auto disable = adv ? (PFN_DisableTraceEx2)GetProcAddress(adv, "DisableTraceEx2") : nullptr;
+    if (!enable || !disable) { m_reason.store(kReasonApi); return false; }
+
+    s_self = this;
+    m_stop = false;
+    m_reason.store(0);
+    m_ev_total.store(0); m_ev_other.store(0); m_host_tx.store(0); m_host_rx.store(0);
+    m_drop_if.store(0); m_drop_mc.store(0); m_drop_parse.store(0);
+    for (auto& l : m_lay) l.store(0);
+    m_off_ifidx = m_off_size = m_off_frag = -1;
+    m_win_seq.store(0); m_win_invalid.store(0); m_silent_windows.store(0); m_ev_at_win.store(0);
+    m_consumed_win = 0; m_last_lost = 0; m_last_log_tick = 0;
+    if (m_wake) CloseHandle(m_wake);
+    m_wake = CreateEventW(nullptr, TRUE, FALSE, nullptr);    // 手动复位；失败则等待退回 Sleep
+
+    // 缓冲区要留出会话名的位置：裸 sizeof 在真机上得 ERROR_MORE_DATA(234)（EtwCapture 同款坑）
+    BYTE sbuf[sizeof(EVENT_TRACE_PROPERTIES) + 64 * sizeof(wchar_t)] = {};
+    auto* sp = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(sbuf);
+    sp->Wnode.BufferSize = sizeof(sbuf);
+    ControlTraceW(0, kSessionName, sp, EVENT_TRACE_CONTROL_STOP);   // 上次没停干净的残留
+
+    const DWORD nameBytes = (DWORD)((wcslen(kSessionName) + 1) * sizeof(wchar_t));
+    std::vector<BYTE> buf(sizeof(EVENT_TRACE_PROPERTIES) + nameBytes, 0);
+    auto* props = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(buf.data());
+    props->Wnode.BufferSize = (ULONG)buf.size();
+    props->Wnode.ClientContext = 1;                 // QPC
+    props->Wnode.Guid = kSessionGuid;
+    // 32 MB 起：200 ms 窗口内 ~150 MB/s 的事件量（不截断时事件字节 ≈ 流量 1.2 倍）
+    props->BufferSize = 256; props->MinimumBuffers = 128; props->MaximumBuffers = 256;
+    props->FlushTimer = 1;                          // 100 ms
+    props->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    props->EnableFlags = 0;
+    TRACEHANDLE session = 0;
+    ULONG rc = StartTraceW(&session, kSessionName, props);
+    if (rc != ERROR_SUCCESS) {
+        // 5 = ERROR_ACCESS_DENIED（非管理员，2026-12-29 实测）
+        m_reason.store(rc);
+        if (m_wake) { CloseHandle(m_wake); m_wake = nullptr; }
+        return false;
+    }
+    m_session = session;
+    try {
+        m_consumer = std::thread([this] { ConsumerLoop(); });
+        m_window = std::thread([this] { WindowLoop(); });
+    } catch (...) {
+        m_stop = true;
+        ControlTraceW(m_session, nullptr, sp, EVENT_TRACE_CONTROL_STOP);
+        m_reason.store(kReasonApi);
+        if (m_wake) { CloseHandle(m_wake); m_wake = nullptr; }
+        return false;
+    }
+    m_running = true;
+    LogLine(L"ndis start mode=%ls period=%d window=%d kw=%016llx bufsz=%d min=%d max=%d", 
+            s_continuous.load() ? L"continuous" : L"sampling", s_period_ms.load(), s_window_ms.load(),
+            kKeywordBoth, 256, 128, 256);
+    return true;
+}
+
+void NdisCapture::Stop() {
+    // 串行化同 EtwCapture::Stop（review C1）：后进来者直接返回，绝不等待
+    bool expected = false;
+    if (!m_stopping.compare_exchange_strong(expected, true)) return;
+    StopCore();
+    m_stopping = false;
+}
+
+void NdisCapture::StopCore() {
+    if (g_pnm_exit_threads_dead) {
+        // 进程退出（Win8+）：一个会话都不停，理由见 EtwCapture::StopCore；自建会话下次
+        // Start 按残留会话停掉重起。
+        m_stop = true;
+        if (m_window.joinable()) m_window.detach();
+        if (m_consumer.joinable()) m_consumer.detach();
+        m_running = false;
+        return;
+    }
+    if (!m_running && !m_window.joinable() && !m_consumer.joinable()) return;
+    m_stop = true;
+    if (m_wake) SetEvent(m_wake);
+    // 窗口线程退出前会 DisableTraceEx2
+    if (m_window.joinable()) {
+        try { m_window.join(); } catch (...) { m_window.detach(); }
+    }
+    BYTE sbuf[sizeof(EVENT_TRACE_PROPERTIES) + 64 * sizeof(wchar_t)] = {};
+    auto* sp = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(sbuf);
+    sp->Wnode.BufferSize = sizeof(sbuf);
+    if (m_session) ControlTraceW(m_session, nullptr, sp, EVENT_TRACE_CONTROL_STOP);
+    if (m_consumer.joinable()) {
+        try { m_consumer.join(); } catch (...) { m_consumer.detach(); }
+    }
+    TRACEHANDLE h = m_consumer_handle.exchange(INVALID_PROCESSTRACE_HANDLE);
+    if (h != INVALID_PROCESSTRACE_HANDLE) CloseTrace(h);
+    m_session = 0;
+    m_running = false;
+    if (m_wake) { CloseHandle(m_wake); m_wake = nullptr; }
+    for (auto* p : m_net_retired) delete p;
+    m_net_retired.clear();
+    m_net_retired_tick.clear();
+}
+
+void NdisCapture::ConsumerLoop() {
+    EVENT_TRACE_LOGFILEW lf;
+    memset(&lf, 0, sizeof(lf));
+    lf.LoggerName = const_cast<LPWSTR>(kSessionName);
+    lf.ProcessTraceMode = EVENT_TRACE_REAL_TIME_MODE | PROCESS_TRACE_MODE_EVENT_RECORD;
+    lf.EventRecordCallback = &Callback;
+    TRACEHANDLE h = OpenTraceW(&lf);
+    if (h == INVALID_PROCESSTRACE_HANDLE) {
+        m_reason.store(::GetLastError());
+        LogLine(L"ndis OpenTrace failed %lu", m_reason.load());
+        m_stop = true;
+        if (m_wake) SetEvent(m_wake);
+        return;
+    }
+    m_consumer_handle = h;
+    ProcessTrace(&h, 1, nullptr, nullptr);    // 会话 STOP 后返回
+}
+
+// 窗口线程：采样模式下周期开关 provider；常驻模式只开一次。每轮结束把 *_win 结转进 *_last。
+void NdisCapture::WindowLoop() {
+    HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+    auto enable = adv ? (PFN_EnableTraceEx2)GetProcAddress(adv, "EnableTraceEx2") : nullptr;
+    auto disable = adv ? (PFN_DisableTraceEx2)GetProcAddress(adv, "DisableTraceEx2") : nullptr;
+    if (!enable || !disable) { m_reason.store(kReasonApi); m_stop = true; return; }
+    bool opened = false;
+    while (!m_stop.load()) {
+        if (GetTickCount64() - m_net_refresh_tick > 10000) RefreshNetInfo();
+        if (!opened) {
+            ULONG er = enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, kLevel, kKeywordBoth, 0, 0, nullptr);
+            if (er != ERROR_SUCCESS) { m_reason.store(er); m_stop = true; break; }
+            opened = true;
+        }
+        ULONGLONG t0 = GetTickCount64();
+        DWORD tau = (DWORD)(s_continuous.load() ? s_period_ms.load() : s_window_ms.load());
+        if (WaitForSingleObject(m_wake, tau) == WAIT_OBJECT_0) break;
+        if (!s_continuous.load()) {
+            disable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0);
+            // 尾巴：FlushTimer(100ms) 内到达的事件算进本窗
+            if (WaitForSingleObject(m_wake, 150) == WAIT_OBJECT_0) break;
+        }
+        ULONGLONG t1 = GetTickCount64();
+        PublishWindow((DWORD)(t1 - t0));
+        DWORD rest = s_continuous.load() ? 0 : (DWORD)s_period_ms.load() - (DWORD)(t1 - t0);
+        if (rest > 0 && WaitForSingleObject(m_wake, rest) == WAIT_OBJECT_0) break;
+    }
+    if (opened) disable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0);
+}
+
+void NdisCapture::PublishWindow(DWORD win_ms) {
+    uint64_t any = 0;
+    size_t devs = 0;
+    for (auto& d : m_devs) {
+        if (!d.used.load(std::memory_order_relaxed)) continue;
+        devs++;
+        uint64_t tx = d.tx_win.exchange(0, std::memory_order_acq_rel);
+        uint64_t rx = d.rx_win.exchange(0, std::memory_order_acq_rel);
+        d.tx_last.store(tx, std::memory_order_release);
+        d.rx_last.store(rx, std::memory_order_release);
+        any += tx + rx;
+    }
+    m_win_ms = win_ms;
+    uint32_t seq = m_win_seq.load(std::memory_order_relaxed) + 1;
+    // 窗口内 EventsLost 增量 > 0 → 该窗作废（速率沿用上一有效窗，累计不加）
+    uint32_t lost = QueryLost();
+    if (lost > m_last_lost) {
+        m_win_invalid.store(seq, std::memory_order_relaxed);
+        LogLine(L"ndis win %u lost=%u (window discarded)", seq, lost - m_last_lost);
+    }
+    m_last_lost = lost;
+    // provider 不出事件：连续 10 个窗口连 host 流量都没有 → 支路关闭（系统上没有这个 provider）
+    if (any == 0 && m_ev_total.load(std::memory_order_relaxed) == m_ev_at_win.load(std::memory_order_relaxed)) {
+        if (++m_silent_windows >= kSilentWindows) { m_reason.store(kReasonSilent); m_stop = true; LogLine(L"ndis silent: provider emitted nothing, giving up"); }
+    } else {
+        m_silent_windows = 0;
+    }
+    m_ev_at_win = m_ev_total.load(std::memory_order_relaxed);
+    m_win_seq.store(seq, std::memory_order_release);
+    ULONGLONG now = GetTickCount64();
+    if (now - m_last_log_tick >= 5000) {
+        m_last_log_tick = now;
+        LogLine(L"ndis win=%u %ums host_tx=%llu host_rx=%llu other_pk=%llu devs=%zu lost=%u ev=%llu lay(11/eth/snap)=%u/%u/%u drop(if/mc/parse)=%llu/%llu/%llu",
+                seq, win_ms, m_host_tx.load(), m_host_rx.load(), m_ev_other.load(), devs, lost,
+                m_ev_total.load(), m_lay[0].load(), m_lay[1].load(), m_lay[2].load(),
+                m_drop_if.load(), m_drop_mc.load(), m_drop_parse.load());
+    }
+}
+
+ULONG NdisCapture::QueryLost() {
+    BYTE sbuf[sizeof(EVENT_TRACE_PROPERTIES) + 64 * sizeof(wchar_t)] = {};
+    auto* sp = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(sbuf);
+    sp->Wnode.BufferSize = sizeof(sbuf);
+    if (ControlTraceW(0, kSessionName, sp, EVENT_TRACE_CONTROL_QUERY) != ERROR_SUCCESS) return m_last_lost;
+    return sp->EventsLost;
+}
+
+// 宿主单播地址（全部接口）+ 硬件接口索引。GetAdaptersAddresses 每 10 s 一次，旧版本延迟 60 s 释放
+// （回调拿到的指针在这一次调用内一定有效）。
+bool NdisCapture::RefreshNetInfo() {
+    m_net_refresh_tick = GetTickCount64();
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG size = 1 << 20;
+    std::vector<BYTE> buf(size);
+    auto* head = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    if (GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, head, &size) != NO_ERROR) return false;
+    NetInfo* ni = new NetInfo();
+    for (auto* ad = head; ad; ad = ad->Next) {
+        for (auto* ua = ad->FirstUnicastAddress; ua; ua = ua->Next) {
+            auto* sa = ua->Address.lpSockaddr;
+            if (!sa) continue;
+            if (sa->sa_family == AF_INET) {
+                uint32_t a; memcpy(&a, &reinterpret_cast<sockaddr_in*>(sa)->sin_addr, 4); ni->v4.push_back(a);
+            } else if (sa->sa_family == AF_INET6) {
+                auto* a6 = reinterpret_cast<uint8_t*>(&reinterpret_cast<sockaddr_in6*>(sa)->sin6_addr);
+                ni->v6.insert(ni->v6.end(), a6, a6 + 16);
+            }
+        }
+        if (ad->OperStatus != IfOperStatusUp) continue;
+        MIB_IF_ROW2 row; memset(&row, 0, sizeof(row));
+        row.InterfaceIndex = ad->IfIndex;
+        if (GetIfEntry2(&row) != NOERROR) continue;
+        if (!row.InterfaceAndOperStatusFlags.HardwareInterface) continue;
+        if (ni->ifidx.size() < 16) ni->ifidx.push_back(ad->IfIndex);
+    }
+    std::sort(ni->v4.begin(), ni->v4.end());
+    // 16 字节记录按字节序排序（与 SortedHas128 的 memcmp 二分同一序）
+    if (!ni->v6.empty()) {
+        auto* b = reinterpret_cast<std::array<uint8_t, 16>*>(ni->v6.data());
+        std::sort(b, b + ni->v6.size() / 16);
+    }
+    NetInfo* old = m_net.exchange(ni, std::memory_order_acq_rel);
+    if (old) {
+        m_net_retired.push_back(old);
+        m_net_retired_tick.push_back(GetTickCount64());
+    }
+    // 释放 60 s 前退版本的（retired 列表只有本线程访问）
+    for (size_t i = 0; i < m_net_retired.size();) {
+        if (GetTickCount64() - m_net_retired_tick[i] > 60000) {
+            delete m_net_retired[i];
+            m_net_retired.erase(m_net_retired.begin() + i);
+            m_net_retired_tick.erase(m_net_retired_tick.begin() + i);
+        } else i++;
+    }
+    return true;
+}
+
+// ============================================================
+// 回调
+// ============================================================
+void WINAPI NdisCapture::Callback(PEVENT_RECORD rec) {
+    NdisCapture* self = s_self;
+    if (self) self->OnEvent(rec);
+}
+
+bool NdisCapture::ResolveOffsets(PEVENT_RECORD rec) {
+    ULONG need = 0;
+    if (TdhGetEventInformation(rec, 0, nullptr, nullptr, &need) != ERROR_INSUFFICIENT_BUFFER || !need) return false;
+    std::vector<BYTE> buf(need);
+    auto* info = reinterpret_cast<TRACE_EVENT_INFO*>(buf.data());
+    if (TdhGetEventInformation(rec, 0, nullptr, info, &need) != ERROR_SUCCESS) return false;
+    uint32_t o = 0;
+    for (ULONG i = 0; i < info->TopLevelPropertyCount; i++) {
+        auto& p = info->EventPropertyInfoArray[i];
+        const wchar_t* nm = p.NameOffset ? reinterpret_cast<const wchar_t*>(buf.data() + p.NameOffset) : L"";
+        std::wstring n(nm);
+        for (auto& c : n) c = (wchar_t)towlower(c);
+        if (n == L"miniportifindex") m_off_ifidx = (int)o;
+        else if (n == L"fragmentsize") m_off_size = (int)o;
+        else if (n == L"fragment" && p.nonStructType.InType == TDH_INTYPE_BINARY) m_off_frag = (int)o;
+        switch (p.nonStructType.InType) {
+            case TDH_INTYPE_UINT8: case TDH_INTYPE_INT8: case TDH_INTYPE_BOOLEAN: o += 1; break;
+            case TDH_INTYPE_UINT16: case TDH_INTYPE_INT16: o += 2; break;
+            case TDH_INTYPE_UINT32: case TDH_INTYPE_INT32: o += 4; break;
+            case TDH_INTYPE_UINT64: case TDH_INTYPE_INT64: case TDH_INTYPE_POINTER: case TDH_INTYPE_SIZET: o += 8; break;
+            default: break;     // 变长 binary 之后不会再有固定偏移属性（本事件里它是最后一个）
+        }
+    }
+    if (m_off_ifidx < 0 || m_off_size < 0 || m_off_frag < 0) { m_off_frag = -1; return false; }
+    return true;
+}
+
+NdisCapture::NdisCapture::Dev* NdisCapture::FindOrCreateDev(const uint8_t* key16) {
+    Dev* free_slot = nullptr; Dev* stale = nullptr; uint32_t stale_seq = UINT32_MAX;
+    for (auto& d : m_devs) {
+        if (d.used.load(std::memory_order_relaxed)) {
+            if (memcmp(d.key, key16, 16) == 0) return &d;
+            uint32_t s = d.last_seen_win.load(std::memory_order_relaxed);
+            if (s < stale_seq) { stale_seq = s; stale = &d; }
+        } else if (!free_slot) free_slot = &d;
+    }
+    Dev* d = free_slot ? free_slot : stale;
+    if (!d) return nullptr;
+    if (d->used.load(std::memory_order_relaxed)) {   // 淘汰：清零
+        d->tx_win = 0; d->rx_win = 0; d->tx_last = 0; d->rx_last = 0; d->pid = 0;
+        d->cum_tx = 0; d->cum_rx = 0; d->ema_tx = 0; d->ema_rx = 0; d->idle_windows = 0;
+    }
+    memcpy(d->key, key16, 16);
+    d->used.store(true, std::memory_order_relaxed);
+    return d;
+}
+
+void NdisCapture::OnEvent(PEVENT_RECORD rec) {
+    const auto& ed = rec->EventHeader.EventDescriptor;
+    if (ed.Id != 1001) return;                       // 1002 元数据 / 1014 MediaType 直接丢
+    m_ev_total.fetch_add(1, std::memory_order_relaxed);
+    if (m_off_frag < 0 && !ResolveOffsets(rec)) return;
+    const BYTE* ud = static_cast<const BYTE*>(rec->UserData);
+    const USHORT ulen = rec->UserDataLength;
+    if (!ud || ulen <= (USHORT)m_off_frag || ulen < (USHORT)(m_off_frag + 4)) return;
+    uint32_t ifidx; memcpy(&ifidx, ud + m_off_ifidx, 4);
+    NetInfo* net = m_net.load(std::memory_order_acquire);
+    if (!net) return;
+    bool hw = false;
+    for (uint32_t i : net->ifidx) if (i == ifidx) { hw = true; break; }
+    if (!hw) { m_drop_if.fetch_add(1, std::memory_order_relaxed); return; }
+    uint32_t size; memcpy(&size, ud + m_off_size, 4);
+    const uint8_t* frag = ud + m_off_frag;
+    const uint32_t actual = (uint32_t)ulen - (uint32_t)m_off_frag;
+    const uint32_t plen = size < actual ? size : actual;
+    const bool tx = (ed.Keyword & 0x0000000100000000ULL) != 0;
+    NdisFrame f;
+    NdisVerdict v = NdisClassifyFrame(frag, plen, tx, f, net->v4.data(), (uint32_t)net->v4.size(),
+                                      net->v6.data(), (uint32_t)(net->v6.size() / 16));
+    if (v == NdisVerdict::Drop) { (f.has_ip ? m_drop_mc : m_drop_parse).fetch_add(1, std::memory_order_relaxed); return; }
+    m_lay[f.layout >= 1 && f.layout <= 3 ? f.layout - 1 : 0].fetch_add(1, std::memory_order_relaxed);
+    if (v == NdisVerdict::Host) { (tx ? m_host_tx : m_host_rx).fetch_add(size, std::memory_order_relaxed); return; }
+    // 槽位键 = 桥接设备的 IP：Tx 取源、Rx 取目的（两端 IP 都不属宿主，非宿主那端就是设备）
+    const uint8_t* devip = tx ? f.sip : f.dip;
+    if (!devip) return;
+    uint8_t key[16]; NdisAddrKey(devip, f.ip6, key);
+    Dev* d = FindOrCreateDev(key);
+    if (!d) return;
+    if (tx ? f.sa : f.da) memcpy(d->oui_mac, tx ? f.sa : f.da, 6);
+    (tx ? d->tx_win : d->rx_win).fetch_add(size, std::memory_order_relaxed);
+    d->last_seen_win.store(m_win_seq.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    m_ev_other.fetch_add(1, std::memory_order_relaxed);
+    // Tx 事件的 ProcessId = 发送方 VM 进程（2026-12-29 vmware-vmx.exe 实测）；每设备每秒最多校验一次
+    DWORD pid = rec->EventHeader.ProcessId;
+    if (tx && pid > 4 && d->pid.load(std::memory_order_relaxed) != pid) {
+        ULONGLONG now = GetTickCount64();
+        if (now - d->pid_chk.load(std::memory_order_relaxed) > 1000) {
+            d->pid_chk.store(now, std::memory_order_relaxed);
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (h) { d->pid.store(pid, std::memory_order_relaxed); CloseHandle(h); }
+        }
+    }
+}
+
+// ============================================================
+// 统计线程：GetStats
+// ============================================================
+std::vector<ProcTraffic> NdisCapture::GetStats() {
+    std::vector<ProcTraffic> out;
+    if (!m_running.load()) return out;
+    uint32_t seq = m_win_seq.load(std::memory_order_acquire);
+    if (seq != 0 && seq != m_consumed_win) {
+        const bool bad = (m_win_invalid.load(std::memory_order_acquire) == seq);
+        const double win_sec = m_win_ms > 0 ? m_win_ms / 1000.0 : 1.0;
+        const double scale = s_continuous.load() ? 1.0 : (double)s_period_ms.load() / (double)(m_win_ms > 0 ? m_win_ms : 1);
+        for (auto& d : m_devs) {
+            if (!d.used.load(std::memory_order_acquire)) continue;
+            uint64_t tx = d.tx_last.load(std::memory_order_acquire);
+            uint64_t rx = d.rx_last.load(std::memory_order_acquire);
+            if (!bad) {
+                d.ema_tx = 0.5 * (tx / win_sec) + 0.5 * d.ema_tx;
+                d.ema_rx = 0.5 * (rx / win_sec) + 0.5 * d.ema_rx;
+                d.cum_tx += (uint64_t)(tx * scale);
+                d.cum_rx += (uint64_t)(rx * scale);
+                if (tx || rx) d.idle_windows = 0; else d.idle_windows++;
+            }
+        }
+        m_consumed_win = seq;
+    }
+    for (auto& d : m_devs) {
+        if (!d.used.load(std::memory_order_acquire)) continue;
+        if (d.idle_windows > kIdleWindowsMax) continue;
+        DWORD pid = d.pid.load(std::memory_order_acquire);
+        if (pid) {
+            // 进程没了（VM 关机 / PID 复用）→ 回落伪条目
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (h) CloseHandle(h);
+            else { d.pid.store(0, std::memory_order_release); pid = 0; }
+        }
+        ProcTraffic e;
+        e.pid = pid ? pid : NdisPseudoPid(d.key);
+        if (pid) {
+            e.name = ProcName(pid);
+            e.exe_path = ProcPath(pid);
+        } else {
+            e.name = NdisDeviceTypeName(d.oui_mac);
+        }
+        e.bytes_sent = d.cum_tx; e.bytes_recv = d.cum_rx;
+        e.speed_up = d.ema_tx; e.speed_down = d.ema_rx;
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+std::wstring NdisCapture::ProcName(DWORD pid) {
+    std::lock_guard<std::mutex> lk(m_name_mutex);
+    auto it = m_name_cache.find(pid);
+    if (it != m_name_cache.end()) return it->second;
+    std::wstring name;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h) {
+        wchar_t path[MAX_PATH]; DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(h, 0, path, &n) && n > 0 && n < MAX_PATH) {
+            const wchar_t* b = wcsrchr(path, L'\\');
+            name = b ? b + 1 : path;
+            std::wstring p(path);
+            m_path_cache[pid] = p;
+        }
+        CloseHandle(h);
+    }
+    if (name.empty()) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe; pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do { if (pe.th32ProcessID == pid) { name = pe.szExeFile; break; } } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+    }
+    if (name.empty()) name = L"<" + std::to_wstring(pid) + L">";
+    if (name[0] != L'<') m_name_cache[pid] = name;
+    return name;
+}
+
+std::wstring NdisCapture::ProcPath(DWORD pid) {
+    std::lock_guard<std::mutex> lk(m_name_mutex);
+    auto it = m_path_cache.find(pid);
+    return it == m_path_cache.end() ? std::wstring() : it->second;
+}
