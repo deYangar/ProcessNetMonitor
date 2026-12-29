@@ -707,6 +707,13 @@ void CProcessNetPlugin::DataRequired() {
             usesEtw = true;
         }
     }
+    // 自动模式对账要的是「本机程序」的速率，必须在并入 NDIS 条目之前喂（否则桥接流量被算进本机，
+    // 差值永远为零，支路永远开不起来）
+    {
+        double hu = 0, hd = 0;
+        for (auto& s : stats) { hu += s.speed_up; hd += s.speed_down; }
+        m_ndis.ObserveHost(hu, hd);
+    }
     MergeNdisEntries(stats);
     double su = 0, sd = 0;
     for (auto& s : stats) { su += s.speed_up; sd += s.speed_down; }
@@ -866,6 +873,14 @@ void CProcessNetPlugin::RefreshTick() {
     // Rolling ~1s speed window (aligned with TM's default 1000ms monitor span)
     ComputeWindowSpeeds(stats);
 
+    // 自动模式对账要的是「本机程序」的速率，必须在并入 NDIS 条目之前喂（否则桥接流量被算进本机，
+    // 差值永远为零，支路永远开不起来）
+    {
+        double hu = 0, hd = 0;
+        for (auto& s : stats) { hu += s.speed_up; hd += s.speed_down; }
+        m_ndis.ObserveHost(hu, hd);
+    }
+
     // NDIS 支路条目（桥接/转发流量）：speed 已按采样窗口算好，不进滚动窗口；在标题求和之前并入
     MergeNdisEntries(stats);
 
@@ -944,8 +959,7 @@ void CProcessNetPlugin::PopupRefreshFromSnapshot() {
 }
 
 // NDIS 支路条目并入 stats：同 pid 累加（vmware-vmx.exe 的 NAT 流量 TcpIp 已记在它头上，桥接
-// 流量叠加上去），没有则追加。同一个 pid 可能来自多个 IP 槽（VM 的 v4/v6 各一个），都会并到
-// 同一条。
+// 流量叠加上去），没有则追加。支路没开（自动模式空闲 / 复选框关 / 非管理员）时直接返回，stats 不变。
 void CProcessNetPlugin::MergeNdisEntries(std::vector<ProcTraffic>& stats) {
     if (!m_ndis.IsRunning()) return;
     auto nd = m_ndis.GetStats();
@@ -963,15 +977,21 @@ void CProcessNetPlugin::MergeNdisEntries(std::vector<ProcTraffic>& stats) {
     }
 }
 
-// ENV 行 ndis= 字段：sampling / off reason=<Win32 或 0xE0 错误码>。RefreshTick 每 5 秒调一次，
-// 支路中途关闭（silent / 会话掉了）也能在日志里看到。
+// ENV 行 ndis= 字段：continuous / sampling / off reason=…；自动模式下带状态（idle / arming /
+// active / cooldown）。RefreshTick 每 5 秒调一次，支路中途开 / 关都能在日志里看到。
 void CProcessNetPlugin::SyncNdisEnvStatus() {
-    wchar_t buf[64];
+    wchar_t buf[96];
     if (m_ndis.IsRunning()) {
-        if (NdisCapture::WindowMs() >= NdisCapture::PeriodMs()) swprintf_s(buf, 64, L"continuous");
-        else swprintf_s(buf, 64, L"sampling p=%dms w=%dms", NdisCapture::PeriodMs(), NdisCapture::WindowMs());
+        if (NdisCapture::WindowMs() >= NdisCapture::PeriodMs()) swprintf_s(buf, 96, L"continuous");
+        else swprintf_s(buf, 96, L"sampling p=%dms w=%dms", NdisCapture::PeriodMs(), NdisCapture::WindowMs());
     } else {
-        swprintf_s(buf, 64, L"off reason=%lu", (unsigned long)m_ndis.DisableReason());
+        swprintf_s(buf, 96, L"off reason=%lu", (unsigned long)m_ndis.DisableReason());
+    }
+    if (NdisCapture::Auto()) {
+        static const wchar_t* kSt[] = { L"idle", L"arming", L"active", L"cooldown" };
+        wchar_t a[48];
+        swprintf_s(a, 48, L" auto=%ls", kSt[m_ndis.AutoState() & 3]);
+        wcscat_s(buf, a);
     }
     EtwCapture::SetNdisStatus(buf);
 }

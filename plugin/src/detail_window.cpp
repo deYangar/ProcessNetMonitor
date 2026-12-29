@@ -1404,6 +1404,7 @@ void CDetailWindow::SaveSettings() {
     fprintf(f, "  \"ndis_enabled\": %s,\n", m_ndis_enabled ? "true" : "false");
     fprintf(f, "  \"ndis_period_ms\": %d,\n", m_ndis_period_ms);
     fprintf(f, "  \"ndis_window_ms\": %d,\n", m_ndis_window_ms);
+    fprintf(f, "  \"ndis_auto\": %s,\n", m_ndis_auto ? "true" : "false");
     fprintf(f, "  \"crash_dump\": %s,\n", m_crash_dump ? "true" : "false");
     // 颜色模式：0=跟随系统 1=深色 2=浅色（详情窗与悬浮提示共享）
     fprintf(f, "  \"color_mode\": %d,\n", s_color_mode);
@@ -1605,6 +1606,14 @@ void CDetailWindow::LoadSettings() {
                 if (v >= 50 && v <= 60000) m_ndis_window_ms = v;
             }
         }
+        pos = json.find("\"ndis_auto\"");
+        if (pos != std::string::npos) {
+            pos = json.find(':', pos);
+            if (pos != std::string::npos) {
+                std::string sub = json.substr(pos + 1, 16);
+                m_ndis_auto = (sub.find("false") == std::string::npos);
+            }
+        }
     }
     // Parse lang (default "auto" = follow TM; otherwise a BCP-47 tag)
     {
@@ -1687,6 +1696,7 @@ void CDetailWindow::LoadSettings() {
 
 void CDetailWindow::SyncNdisConfig() {
     NdisCapture::SetConfig(m_ndis_enabled, m_ndis_period_ms, m_ndis_window_ms, false);
+    NdisCapture::SetAuto(m_ndis_auto);
 }
 
 void CDetailWindow::SyncDebugLogs() {

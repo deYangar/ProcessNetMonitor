@@ -249,6 +249,7 @@ private:
     bool m_ndis_enabled = true;   // NDIS 支路开关（默认 ON；settings.json "ndis_enabled"）
     int m_ndis_period_ms = 2000;  // 采样周期（"ndis_period_ms"，500~60000）
     int m_ndis_window_ms = 2000;  // 开窗时长（"ndis_window_ms"，50~period）；>= period 即常开（默认）
+    bool m_ndis_auto = true;      // 自动模式（"ndis_auto"，默认开）：对账到非本机流量才开采集；false = 常开
     DWORD m_context_menu_pid = 0;
     std::wstring m_context_menu_path;
 

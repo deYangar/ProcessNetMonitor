@@ -36,6 +36,9 @@ static LONGLONG s_qpc_freq = 1;        // QueryPerformanceFrequency，Start 时�
 
 // 常开模式的速率窗口（毫秒）：1 秒，与 TM 本体的监控跨度一致
 static const DWORD kContWindowMs = 1000;
+// ETW 会话缓冲区（256 KB 一块）：Min = 起步常驻，Max = 丢事件前可增长到的上限
+static const ULONG kBufMin = 32;
+static const ULONG kBufMax = 256;
 
 typedef ULONG (WINAPI *PFN_EnableTraceEx2)(TRACEHANDLE, LPCGUID, ULONG, UCHAR, ULONGLONG, ULONGLONG, ULONG,
                                             PENABLE_TRACE_PARAMETERS);
@@ -47,6 +50,8 @@ std::atomic<bool> NdisCapture::s_enabled{ true };
 std::atomic<int> NdisCapture::s_period_ms{ 2000 };
 std::atomic<int> NdisCapture::s_window_ms{ 200 };
 std::atomic<bool> NdisCapture::s_continuous{ false };
+std::atomic<bool> NdisCapture::s_auto{ true };
+std::atomic<bool> NdisCapture::s_id_filter{ true };
 
 // 默认常开：window_ms >= period_ms 即常开（速率按 1 秒窗口算，与 TM 口径一致）。采样模式
 // （window < period）只省用户态解析、不省内核 ETW 开销，实测 CPU 0.85% vs 常开 0.77%，还带来
@@ -102,7 +107,29 @@ void NdisCapture::LogLine(const wchar_t* fmt, ...) {
 // ============================================================
 NdisCapture::~NdisCapture() { Stop(); }
 
+// 公开入口：自动模式只起控制线程（采集由它按需开），常开模式直接起采集
 bool NdisCapture::Start() {
+    if (s_auto.load()) { StartAuto(); return true; }
+    return StartCapture();
+}
+
+void NdisCapture::StartAuto() {
+    if (m_auto.joinable()) return;
+    m_auto_quit = false;
+    RefreshNetInfo();                 // 控制线程自己维护地址 / 接口表（采集没开时窗口线程不存在）
+    try { m_auto = std::thread([this] { AutoLoop(); }); }
+    catch (...) { m_reason.store(kReasonApi); }
+}
+
+void NdisCapture::StopAuto() {
+    m_auto_quit = true;
+    if (g_pnm_exit_threads_dead) { if (m_auto.joinable()) m_auto.detach(); return; }
+    if (m_auto.joinable()) {
+        try { m_auto.join(); } catch (...) { m_auto.detach(); }
+    }
+}
+
+bool NdisCapture::StartCapture() {
     if (m_running) return true;
     if (!s_enabled.load()) { m_reason.store(kReasonDisabled); return false; }
     DWORD build = 0;
@@ -119,6 +146,8 @@ bool NdisCapture::Start() {
     m_reason.store(0);
     LARGE_INTEGER qf; QueryPerformanceFrequency(&qf); s_qpc_freq = qf.QuadPart ? qf.QuadPart : 1;
     m_ev_total.store(0); m_ev_kept.store(0); m_ev_other.store(0); m_host_tx.store(0); m_host_rx.store(0);
+    m_cb_all.store(0); m_win_other = 0;
+    for (auto& d : m_devs) d.used.store(false, std::memory_order_relaxed);   // 重开：设备表从零开始
     m_win_start = 0; m_win_end = 0; m_seen_events = false;
     m_drop_if.store(0); m_drop_mc.store(0); m_drop_parse.store(0);
     for (auto& l : m_lay) l.store(0);
@@ -140,8 +169,9 @@ bool NdisCapture::Start() {
     props->Wnode.BufferSize = (ULONG)buf.size();
     props->Wnode.ClientContext = 1;                 // QPC
     props->Wnode.Guid = kSessionGuid;
-    // 32 MB 起：200 ms 窗口内 ~150 MB/s 的事件量（不截断时事件字节 ≈ 流量 1.2 倍）
-    props->BufferSize = 256; props->MinimumBuffers = 128; props->MaximumBuffers = 256;
+    // 缓冲：按需增长（Min 8 MB 起，Max 64 MB）。原先 Min 直接给 32 MB：实时会话的缓冲区是内核
+    // 非分页内存，常开 = 每台机器常驻 32 MB。12 MB/s + 8 MB/s 实测 EventsLost=0（见 ndis 行 nb=）
+    props->BufferSize = 256; props->MinimumBuffers = kBufMin; props->MaximumBuffers = kBufMax;
     props->FlushTimer = 1;                          // 100 ms
     props->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     props->EnableFlags = 0;
@@ -167,11 +197,12 @@ bool NdisCapture::Start() {
     m_running = true;
     LogLine(L"ndis start mode=%ls period=%d window=%d kw=%016llx bufsz=%d min=%d max=%d",
             s_continuous.load() ? L"continuous" : L"sampling", s_period_ms.load(), s_window_ms.load(),
-            kKeywordBoth, 256, 128, 256);
+            kKeywordBoth, 256, (int)kBufMin, (int)kBufMax);
     return true;
 }
 
 void NdisCapture::Stop() {
+    StopAuto();
     // 串行化同 EtwCapture::Stop（review C1）：后进来者直接返回，绝不等待
     bool expected = false;
     if (!m_stopping.compare_exchange_strong(expected, true)) return;
@@ -208,9 +239,12 @@ void NdisCapture::StopCore() {
     m_session = 0;
     m_running = false;
     if (m_wake) { CloseHandle(m_wake); m_wake = nullptr; }
-    for (auto* p : m_net_retired) delete p;
-    m_net_retired.clear();
-    m_net_retired_tick.clear();
+    {
+        std::lock_guard<std::mutex> lk(m_net_mutex);
+        for (auto* p : m_net_retired) delete p;
+        m_net_retired.clear();
+        m_net_retired_tick.clear();
+    }
 }
 
 void NdisCapture::ConsumerLoop() {
@@ -243,7 +277,27 @@ void NdisCapture::WindowLoop() {
     auto enable = adv ? (PFN_EnableTraceEx2)GetProcAddress(adv, "EnableTraceEx2") : nullptr;
     if (!enable) { m_reason.store(kReasonApi); m_stop = true; return; }
     RefreshNetInfo();     // 首个窗口前地址集合必须就位
-    ULONG er = enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, kLevel, kKeywordBoth, 0, 0, nullptr);
+    ULONG er;
+    if (s_id_filter.load()) {
+        // 只要 1001（包数据）。1002 是每个接收包伴随的元数据事件，回调里本来就是开头就丢，但
+        // 内核照样生成、照样走一遍投递；在 provider 侧按事件 ID 过滤掉，接收路径的回调直接减半。
+        // FilterIn 必须显式 TRUE：默认 0 是「排除」语义，h40 实测反过来把 1001 全滤没了
+        EVENT_FILTER_EVENT_ID ids = {};
+        ids.FilterIn = TRUE; ids.Count = 1; ids.Events[0] = 1001;
+        EVENT_FILTER_DESCRIPTOR fd = {};
+        fd.Ptr = (ULONGLONG)&ids; fd.Size = sizeof(ids); fd.Type = EVENT_FILTER_TYPE_EVENT_ID;
+        ENABLE_TRACE_PARAMETERS ep = {};
+        ep.Version = ENABLE_TRACE_PARAMETERS_VERSION;
+        ep.EnableFilterDesc = &fd; ep.FilterDescCount = 1;
+        er = enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, kLevel, kKeywordBoth, 0, 0, &ep);
+        if (er != ERROR_SUCCESS) {
+            // 过滤器不被接受就退回不过滤（功能不变，只是 1002 白跑）
+            LogLine(L"ndis id-filter rejected %lu, enabling without filter", er);
+            er = enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, kLevel, kKeywordBoth, 0, 0, nullptr);
+        }
+    } else {
+        er = enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, kLevel, kKeywordBoth, 0, 0, nullptr);
+    }
     if (er != ERROR_SUCCESS) { m_reason.store(er); m_stop = true; LogLine(L"ndis enable failed %lu", er); return; }
     // 激活延迟：provider 要 ~2 秒才开始出事件，silent 判定从这之后起算
     if (WaitForSingleObject(m_wake, 2500) == WAIT_OBJECT_0) { enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, nullptr); return; }
@@ -292,6 +346,8 @@ void NdisCapture::PublishWindow(DWORD win_ms, uint64_t ev_all) {
         any += tx + rx;
     }
     m_win_ms = win_ms;
+    // 给控制线程的窗口速率（关闭判据）：非本机字节
+    m_win_other.store((uint64_t)(any / (win_ms > 0 ? win_ms / 1000.0 : 1.0)), std::memory_order_relaxed);
     uint32_t seq = m_win_seq.load(std::memory_order_relaxed) + 1;
     // 窗口内 EventsLost 增量 > 0 → 该窗作废（速率沿用上一有效窗，累计不加）
     uint32_t lost = QueryLost();
@@ -309,10 +365,13 @@ void NdisCapture::PublishWindow(DWORD win_ms, uint64_t ev_all) {
     ULONGLONG now = GetTickCount64();
     if (now - m_last_log_tick >= 5000) {
         m_last_log_tick = now;
-        LogLine(L"ndis win=%u %ums ev=%llu kept=%llu host_tx=%llu host_rx=%llu other_pk=%llu devs=%zu lost=%u lay(11/eth/snap)=%u/%u/%u drop(if/mc/parse)=%llu/%llu/%llu",
-                seq, win_ms, (unsigned long long)ev_all, (unsigned long long)m_ev_kept.load(),
+        LogLine(L"ndis win=%u %ums ev=%llu cb=%llu kept=%llu host_tx=%llu host_rx=%llu other_pk=%llu devs=%zu lost=%u nb=%lu auto=%d nic=%.0f host=%.0f lay(11/eth/snap)=%u/%u/%u drop(if/mc/parse)=%llu/%llu/%llu",
+                seq, win_ms, (unsigned long long)ev_all, (unsigned long long)m_cb_all.load(),
+                (unsigned long long)m_ev_kept.load(),
                 (unsigned long long)m_host_tx.load(), (unsigned long long)m_host_rx.load(),
-                (unsigned long long)m_ev_other.load(), devs, lost,
+                (unsigned long long)m_ev_other.load(), devs, lost, (unsigned long)m_nbuffers,
+                m_auto_state.load(std::memory_order_relaxed), m_nic_rx_ps + m_nic_tx_ps,
+                m_host_up.load(std::memory_order_relaxed) + m_host_down.load(std::memory_order_relaxed),
                 m_lay[0].load(), m_lay[1].load(), m_lay[2].load(),
                 (unsigned long long)m_drop_if.load(), (unsigned long long)m_drop_mc.load(), (unsigned long long)m_drop_parse.load());
     }
@@ -323,12 +382,14 @@ ULONG NdisCapture::QueryLost() {
     auto* sp = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(sbuf);
     sp->Wnode.BufferSize = sizeof(sbuf);
     if (ControlTraceW(0, kSessionName, sp, EVENT_TRACE_CONTROL_QUERY) != ERROR_SUCCESS) return m_last_lost;
+    m_nbuffers = sp->NumberOfBuffers;
     return sp->EventsLost;
 }
 
 // 宿主单播地址（全部接口）+ 硬件接口索引。GetAdaptersAddresses 每 10 s 一次，旧版本延迟 60 s 释放
 // （回调拿到的指针在这一次调用内一定有效）。
 bool NdisCapture::RefreshNetInfo() {
+    std::lock_guard<std::mutex> lk(m_net_mutex);      // 窗口线程（常开模式）与控制线程（自动模式）都可能调
     m_net_refresh_tick = GetTickCount64();
     ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     ULONG size = 1 << 20;
@@ -438,6 +499,7 @@ NdisCapture::NdisCapture::Dev* NdisCapture::FindOrCreateDev(const uint8_t* key16
 
 void NdisCapture::OnEvent(PEVENT_RECORD rec) {
     const auto& ed = rec->EventHeader.EventDescriptor;
+    m_cb_all.fetch_add(1, std::memory_order_relaxed);
     if (ed.Id != 1001) return;                       // 1002 元数据 / 1014 MediaType 直接丢
     m_ev_total.fetch_add(1, std::memory_order_relaxed);      // 全量 1001 计数（silent 判定用，不受门控影响）
     // 采样门控按事件时间戳：不在 [win_start, win_end) 里就到此为止（两次原子读 + 一次比较，没有解析）。
@@ -619,4 +681,137 @@ std::wstring NdisCapture::ProcPath(DWORD pid) {
     std::lock_guard<std::mutex> lk(m_name_mutex);
     auto it = m_path_cache.find(pid);
     return it == m_path_cache.end() ? std::wstring() : it->second;
+}
+
+// ============================================================
+// 自动模式：没有桥接流量就不开采集
+// ============================================================
+// 判据是对账，不是猜「有没有装虚拟机」：硬件网卡的字节 − 本机程序的字节 = 没有归属的字节。
+// 桥接虚拟机 / 驱动转发的流量两端 IP 都不是本机，主采集一个字节都看不到，但对网卡来说是实打实
+// 的收发，差值就是它。固有差（帧头 38 B/包、纯 ACK、重传）在正常下载时只有百分之几
+// （perf 行 cover_rx 实测 0.97~1.07），所以两条阈值同时卡：差值 > 64 KB/s 且 > 12% 网卡总速，
+// 连续 4 秒才开（主采集事件比网卡计数晚 1~2 s，起步瞬态要能跨过）。开着以后测得到精确值：连续 5 秒非本机字节 < 8 KB/s 就关，关完冷却 30 秒。
+// 校准系数 r = 本机 payload ÷ 本机帧字节：小包流（游戏 / VoIP）帧头占比高，r 远小于 1，
+// 不校准会把每台玩游戏的机器都判成「有桥接流量」。
+static const double kAutoMinDiff   = 64.0 * 1024;   // B/s
+static const double kAutoRatio     = 0.12;
+static const int    kAutoHotMs     = 4000;
+static const double kAutoCloseBps  = 8.0 * 1024;    // B/s
+static const int    kAutoColdMs    = 5000;
+static const int    kAutoCooldownMs = 30000;
+static const double kAutoBigDiff    = 1.0 * 1024 * 1024;   // 冷却期内「这肯定是真流量」的差值门
+static const double kAutoBigRatio   = 0.25;
+
+void NdisCapture::ObserveHost(double up_bps, double down_bps) {
+    m_host_up.store(up_bps < 0 ? 0 : up_bps, std::memory_order_relaxed);
+    m_host_down.store(down_bps < 0 ? 0 : down_bps, std::memory_order_relaxed);
+}
+
+bool NdisCapture::NicBytes(uint64_t& rx, uint64_t& tx) {
+    NetInfo* net = m_net.load(std::memory_order_acquire);
+    if (!net || net->ifidx.empty()) return false;
+    uint64_t r = 0, t = 0;
+    for (uint32_t idx : net->ifidx) {
+        MIB_IF_ROW2 row; memset(&row, 0, sizeof(row));
+        row.InterfaceIndex = idx;
+        if (GetIfEntry2(&row) != NOERROR) continue;
+        r += row.InOctets; t += row.OutOctets;
+    }
+    rx = r; tx = t;
+    return true;
+}
+
+void NdisCapture::AutoLoop() {
+    int tick = 0;
+    while (!m_auto_quit.load(std::memory_order_relaxed)) {
+        Sleep(100);
+        if (++tick % 5 != 0) continue;                           // 每 500 ms 对账一次
+        if (GetTickCount64() - m_net_refresh_tick > 10000) RefreshNetInfo();
+        uint64_t rx = 0, tx = 0;
+        if (!NicBytes(rx, tx)) continue;
+        const ULONGLONG now = GetTickCount64();
+        if (m_nic_tick && now > m_nic_tick && rx >= m_nic_rx_b && tx >= m_nic_tx_b) {
+            const double sec = (double)(now - m_nic_tick) / 1000.0;
+            const double rr = (double)(rx - m_nic_rx_b) / sec, tr = (double)(tx - m_nic_tx_b) / sec;
+            m_nic_rx_ps = 0.5 * rr + 0.5 * m_nic_rx_ps;
+            m_nic_tx_ps = 0.5 * tr + 0.5 * m_nic_tx_ps;
+        }
+        m_nic_rx_b = rx; m_nic_tx_b = tx; m_nic_tick = now;
+
+        const double nic = m_nic_rx_ps + m_nic_tx_ps;
+        // 主采集的事件比网卡计数晚到 1~2 s，两边都做 EMA 再比，起步 / 收尾的瞬态才不会虚高
+        const double host_now = m_host_up.load(std::memory_order_relaxed) + m_host_down.load(std::memory_order_relaxed);
+        m_host_ema = 0.5 * host_now + 0.5 * m_host_ema;
+        const double host_payload = m_host_ema;
+        const double host_frames = host_payload / (m_cal_r > 0.05 ? m_cal_r : 0.05);
+        const double diff = nic > host_frames ? nic - host_frames : 0;
+        const bool hot = diff > kAutoMinDiff && diff > kAutoRatio * nic;
+
+        switch (m_auto_state.load(std::memory_order_relaxed)) {
+        case 0:   // idle
+        case 1: { // arming
+            if (hot) {
+                m_hot_ms += 500;
+                if (m_auto_state == 0) m_auto_state = 1;          // arming：差值超阈值，计时中
+                if (m_hot_ms >= kAutoHotMs) {
+                    if (StartCapture()) {
+                        m_auto_state = 2; m_cold_ms = 0; m_saw_other = false; m_state_tick = now;
+                        m_last_win_seq = m_win_seq.load(std::memory_order_relaxed);
+                        m_host_integ = 0;
+                        LogLine(L"ndis auto -> active: nic=%.0f host=%.0f diff=%.0f B/s r=%.3f", nic, host_payload, diff, m_cal_r);
+                    } else {
+                        // 起不来（非管理员 / 会话被占）：按冷却处理，30 s 后再试，不刷日志
+                        m_auto_state = 3; m_state_tick = now; m_cooldown_ms = kAutoCooldownMs;
+                        LogLine(L"ndis auto start failed reason=%lu, cooldown", (unsigned long)m_reason.load());
+                    }
+                    m_hot_ms = 0;
+                }
+            } else { m_hot_ms = 0; if (m_auto_state == 1) m_auto_state = 0; }
+            break;
+        }
+        case 3:   // cooldown：刚关掉，不管差值多大都不开（2026-12-29 实测：漏了这条，宿主下载 30 s 误开 4 次）
+            // 例外：差值很大（桥接流量本身在跑）就 2 秒解除——否则冷却窗口正好压在真流量上
+            // （实测：VM 背景流量触发又关，30 s 冷却盖住随后的 VM 下载，29 s 才开）
+            if (diff > kAutoBigDiff && diff > kAutoBigRatio * nic) {
+                m_hot_ms += 500;
+                if (m_hot_ms >= 2000) { m_auto_state = 0; m_hot_ms = 0; LogLine(L"ndis auto -> cooldown cut short: nic=%.0f host=%.0f diff=%.0f B/s", nic, host_payload, diff); }
+            } else m_hot_ms = 0;
+            if (m_auto_state == 3 && now - m_state_tick >= m_cooldown_ms) m_auto_state = 0;
+            break;
+        case 2: { // active
+            m_host_integ += host_payload * 0.5;                   // 本机载荷的时间积分（校准用，抵消事件滞后）
+            const uint32_t seq = m_win_seq.load(std::memory_order_acquire);
+            if (seq != m_last_win_seq) {
+                m_last_win_seq = seq;
+                const double other = (double)m_win_other.load(std::memory_order_relaxed);
+                // 头 4 秒是 provider 激活 + 首 flush，不做判据
+                if (now - m_state_tick > 4000) {
+                    if (other < kAutoCloseBps) m_cold_ms += 1000; else { m_cold_ms = 0; m_saw_other = true; }
+                }
+            }
+            if (!m_running.load(std::memory_order_relaxed)) { m_auto_state = 0; break; }   // 支路自己关了（silent / 复选框）
+            if (m_cold_ms >= kAutoColdMs) {
+                // 校准：本机载荷积分 ÷ 本机帧字节累计（帧头、纯 ACK、非 socket 协议都在帧里）。
+                // 开了却测不到非本机流量 = 差值全是这类开销，必须学会，否则关了又开。累计量对累计量，
+                // 事件晚到 1~2 s 不影响；样本太少不学
+                const uint64_t host_cum = m_host_tx.load(std::memory_order_relaxed) + m_host_rx.load(std::memory_order_relaxed);
+                double r_inst = host_cum > 200 * 1024 && m_host_integ > 200 * 1024 ? m_host_integ / (double)host_cum : 0;
+                double r_new = m_cal_r;
+                if (r_inst > 0) {
+                    if (r_inst < 0.2) r_inst = 0.2; if (r_inst > 2.0) r_inst = 2.0;
+                    r_new = 0.5 * m_cal_r + 0.5 * r_inst;
+                }
+                StopCore();
+                // 测到过非本机流量 = 真有桥接、只是此刻没流量：30 s 后可再开；一个字节都没测到 = 误触发，60 s
+                m_auto_state = 3; m_state_tick = now; m_hot_ms = 0;
+                m_cooldown_ms = m_saw_other ? kAutoCooldownMs : 2 * kAutoCooldownMs;
+                LogLine(L"ndis auto -> cooldown: no non-host traffic for %d ms (r=%.3f -> %.3f nic=%.0f host=%.0f saw_other=%d)",
+                        kAutoColdMs, m_cal_r, r_new, nic, host_payload, (int)m_saw_other);
+                m_cal_r = r_new;
+            }
+            break;
+        }
+        default: m_auto_state = 0; break;
+        }
+    }
 }

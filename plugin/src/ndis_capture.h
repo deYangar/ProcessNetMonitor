@@ -73,6 +73,21 @@ public:
     static bool IsPseudoPid(DWORD pid) { return pid >= 0x7E000001u && pid <= 0x7EFFFFFDu; }
     // 伪条目对应的 IP 文本（"192.168.0.60" / IPv6 原样）；不是伪条目或已淘汰返回空
     std::wstring PseudoIpText(DWORD pid);
+    // 自动模式（默认开）：支路平时不开，没有桥接流量就不付采集成本。统计线程每拍把主采集的
+    // 本机速率喂进来（不含 NDIS 条目），控制线程对账「硬件网卡字节 − 本机字节」：差值持续超阈值
+    // （= 有桥接 / 转发流量）才 Start；开着时连续几秒测不到非本机流量就关。关掉 = 常开（旧行为，调试用）。
+    static void SetAuto(bool on) { s_auto.store(on); }
+    static bool Auto() { return s_auto.load(); }
+    static void SetIdFilter(bool on) { s_id_filter.store(on); }
+    void ObserveHost(double up_bps, double down_bps);
+    // 0 = idle（未开）1 = arming（差值超阈值，计时中）2 = active（开着）3 = cooldown（刚关，暂不再开）
+    int AutoState() const { return m_auto_state.load(std::memory_order_relaxed); }
+    // 硬件网卡累计字节（控制线程每 500 ms 采一次；给日志 / 调试）
+    bool NicBytes(uint64_t& rx, uint64_t& tx);
+    // Start / Stop 现在只管采集本身；控制线程由 StartAuto / StopAuto 管
+    void StartAuto();
+    void StopAuto();
+    bool StartCapture();                           // 真正起 ETW 会话与两条线程（控制线程 / 常开模式调用）
     bool Start();
     void Stop();
     void StopCore();
@@ -142,17 +157,44 @@ private:
     HANDLE m_wake = nullptr;                                // 手动复位，Stop 置位
     TRACEHANDLE m_session = 0;
     std::atomic<TRACEHANDLE> m_consumer_handle{ INVALID_PROCESSTRACE_HANDLE };
+    // 控制线程（自动模式）：每 500 ms 醒一次做对账与开/关决策；Start/Stop 采集都在它上面做，
+    // 统计线程只喂 ObserveHost，绝不被 join 卡住。
+    std::thread m_auto;
+    std::atomic<bool> m_auto_quit{ false };
+    std::atomic<int> m_auto_state{ 0 };
+    void AutoLoop();
+    // ---- 控制线程独占 ----
+    uint64_t m_nic_rx_b = 0, m_nic_tx_b = 0;      // 硬件接口 InOctets / OutOctets 累计
+    ULONGLONG m_nic_tick = 0;                     // 上次采样时刻
+    double m_nic_rx_ps = 0, m_nic_tx_ps = 0;      // 网卡速率 EMA（B/s，含帧头）
+    ULONGLONG m_state_tick = 0;                   // 进入当前状态 / 条件成立的时刻
+    int m_hot_ms = 0;                             // 差值超阈值累计时长
+    int m_cold_ms = 0;                            // 开着但测不到非本机流量累计时长
+    double m_host_ema = 0;                        // 本机速率 EMA（与网卡速率同样平滑后再比）
+    double m_host_integ = 0;                      // active 期间本机载荷的时间积分（校准用）
+    double m_cal_r = 1.0;                         // 校准系数：本机 payload ÷ 本机帧字节
+    bool m_saw_other = false;                     // 本次 active 期间测到过非本机流量（决定冷却时长）
+    int m_cooldown_ms = 30000;                    // 当前冷却期时长
+    uint32_t m_last_win_seq = 0;                  // 已读过的窗口序号
+    // ---- 统计线程写、控制线程读 ----
+    std::atomic<double> m_host_up{ 0 }, m_host_down{ 0 };   // 主采集本机速率 EMA（B/s）
 
     // ---- 配置（Start 前设置）----
     static std::atomic<bool> s_enabled;
     static std::atomic<int> s_period_ms, s_window_ms;
     static std::atomic<bool> s_continuous;
+    static std::atomic<bool> s_auto;
+    static std::atomic<bool> s_id_filter;
+    // 窗口线程每窗写：本窗非本机字节速率（控制线程的关闭判据）
+    std::atomic<uint64_t> m_win_other{ 0 };
     // 启动后连续 kSilentWindows 个窗口（约 40 s，含 2.5 s 激活延迟）一个事件都没有 → 支路关闭。
     // 只在见过事件之前判：空闲机器没流量是正常的，不能当故障。
     static const uint32_t kSilentWindows = 20;
 
     // ---- 回调计数（原子，日志用）----
     std::atomic<uint64_t> m_ev_total{ 0 };          // 到达回调的 1001 事件（全量，不受门控影响）
+    std::atomic<uint64_t> m_cb_all{ 0 };            // 到达回调的全部事件（含 1002 元数据，看过滤器效果）
+    ULONG m_nbuffers = 0;                           // 会话当前缓冲区数（QueryLost 时顺带读）
     std::atomic<uint64_t> m_ev_kept{ 0 };           // 其中落在开窗期内的（真正解析的）
     bool m_seen_events = false;                     // 窗口线程：启动后见过事件，之后不再做 silent 判定
     std::atomic<uint64_t> m_ev_other{ 0 };          // 计入 other 的包
@@ -162,7 +204,8 @@ private:
     std::atomic<uint64_t> m_ev_at_win{ 0 };         // 上一窗口结束时的 m_ev_total（silent 判定）
 
     std::atomic<NetInfo*> m_net{ nullptr };
-    std::vector<NetInfo*> m_net_retired;           // 窗口线程：待删的旧版本
+    std::mutex m_net_mutex;                          // RefreshNetInfo / retired 列表
+    std::vector<NetInfo*> m_net_retired;           // 待删的旧版本（60 s 后释放）
     std::vector<ULONGLONG> m_net_retired_tick;
     ULONGLONG m_net_refresh_tick = 0;              // 窗口线程
     ULONGLONG m_last_lost = 0;                     // 窗口线程
