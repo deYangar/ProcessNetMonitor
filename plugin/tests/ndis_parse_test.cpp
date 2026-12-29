@@ -129,10 +129,10 @@ int main() {
         auto fr = Hex("00 11 22 33 44 55 4C 0F 3E 5A A6 54 08 00 45 00 00 28");
         CHECK(NdisClassifyFrame(fr.data(), (uint32_t)fr.size(), true, f, hv4, n4, hv6, n6) == NdisVerdict::Drop);
     }
-    puts("11. NdisPseudoPid / NdisAddrKey");
+    puts("11. NdisPseudoPid / NdisMacKey");
     {
-        uint8_t k[16]; NdisAddrKey(Hex("C0 A8 00 3C").data(), false, k);
-        CHECK(memcmp(k, Hex("00 00 00 00 00 00 00 00 00 00 FF FF C0 A8 00 3C").data(), 16) == 0);
+        uint8_t k[16]; NdisMacKey(Hex("00 0C 29 AA BB CC").data(), k);
+        CHECK(memcmp(k, Hex("00 0C 29 AA BB CC 00 00 00 00 00 00 00 00 00 00").data(), 16) == 0);
         for (int i = 0; i < 16; i++) {
             uint8_t z[16] = { 0 }; z[0] = (uint8_t)i;
             DWORD p = NdisPseudoPid(z);
@@ -140,7 +140,11 @@ int main() {
             CHECK(p >= 0x7E000001u && p <= 0x7EFFFFFDu);
             CHECK(p == NdisPseudoPid(z));              // 确定
         }
-        CHECK(NdisPseudoPid(k) != NdisPseudoPid(Hex("00 00 00 00 00 00 00 00 00 00 FF FF C0 A8 00 3D").data()));
+        // 不同设备 MAC → 不同伪 pid；同一 MAC 的 IPv4/IPv6 帧落同一键（一台设备一个槽）
+        uint8_t k2[16]; NdisMacKey(Hex("00 0C 29 AA BB CD").data(), k2);
+        CHECK(NdisPseudoPid(k) != NdisPseudoPid(k2));
+        uint8_t h[16]; NdisMacKey(Hex("4C 0F 3E 5A A6 54").data(), h);
+        CHECK(NdisPseudoPid(h) != NdisPseudoPid(k));
     }
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

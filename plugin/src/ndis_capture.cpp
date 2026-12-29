@@ -32,8 +32,6 @@ static const ULONG kReasonOs       = 0xE0000002;   // Win10 之前：provider �
 static const ULONG kReasonApi      = 0xE0000003;   // EnableTraceEx2 取不到
 static const ULONG kReasonSilent   = 0xE0000004;   // provider 连续 10 个窗口不出事件
 
-static const uint8_t kV4MappedPrefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
-
 static LONGLONG s_qpc_freq = 1;        // QueryPerformanceFrequency，Start 时取一次
 
 // 常开模式的速率窗口（毫秒）：1 秒，与 TM 本体的监控跨度一致
@@ -62,10 +60,12 @@ void NdisCapture::SetConfig(bool enabled, int period_ms, int window_ms, bool con
 }
 
 // ============================================================
-// 设备类型名（纯函数 NdisClassifyFrame / NdisPseudoPid / NdisAddrKey 在 ndis_frame.cpp）
+// 设备类型名（纯函数 NdisClassifyFrame / NdisPseudoPid / NdisMacKey 在 ndis_frame.cpp）
 // ============================================================
-const wchar_t* NdisDeviceTypeName(const uint8_t* mac) {
+const wchar_t* NdisDeviceTypeName(const uint8_t* mac, bool host_mac) {
     if (!mac) return TR(L"桥接设备");
+    // 无线桥接下 VMware 做二层改写，虚拟机帧的设备侧地址全是宿主 MAC，OUI 查不到——直接按场景命名
+    if (host_mac) return TR(L"虚拟机 (无线桥接)");
     struct Oui { uint8_t b0, b1, b2; const wchar_t* name; };
     static const Oui table[] = {
         { 0x00, 0x0C, 0x29, L"虚拟机 (VMware)" }, { 0x00, 0x50, 0x56, L"虚拟机 (VMware)" },
@@ -352,7 +352,11 @@ bool NdisCapture::RefreshNetInfo() {
         row.InterfaceIndex = ad->IfIndex;
         if (GetIfEntry2(&row) != NOERROR) continue;
         if (!row.InterfaceAndOperStatusFlags.HardwareInterface) continue;
-        if (ni->ifidx.size() < 16) ni->ifidx.push_back(ad->IfIndex);
+        if (ni->ifidx.size() < 16) {
+            ni->ifidx.push_back(ad->IfIndex);
+            if (ad->PhysicalAddressLength == 6)
+                ni->macs.insert(ni->macs.end(), ad->PhysicalAddress, ad->PhysicalAddress + 6);
+        }
     }
     std::sort(ni->v4.begin(), ni->v4.end());
     // 16 字节记录按字节序排序（与 SortedHas128 的 memcmp 二分同一序）
@@ -425,6 +429,7 @@ NdisCapture::NdisCapture::Dev* NdisCapture::FindOrCreateDev(const uint8_t* key16
     if (d->used.load(std::memory_order_relaxed)) {   // 淘汰：清零
         d->tx_win = 0; d->rx_win = 0; d->tx_last = 0; d->rx_last = 0; d->pid = 0;
         d->cum_tx = 0; d->cum_rx = 0; d->ema_tx = 0; d->ema_rx = 0; d->idle_windows = 0;
+        d->ip_kind.store(0, std::memory_order_relaxed);
     }
     memcpy(d->key, key16, 16);
     d->used.store(true, std::memory_order_relaxed);
@@ -461,16 +466,28 @@ void NdisCapture::OnEvent(PEVENT_RECORD rec) {
     if (v == NdisVerdict::Drop) { (f.has_ip ? m_drop_mc : m_drop_parse).fetch_add(1, std::memory_order_relaxed); return; }
     m_lay[f.layout >= 1 && f.layout <= 3 ? f.layout - 1 : 0].fetch_add(1, std::memory_order_relaxed);
     if (v == NdisVerdict::Host) { (tx ? m_host_tx : m_host_rx).fetch_add(size, std::memory_order_relaxed); return; }
-    // 槽位键 = 桥接设备的 IP：Tx 取源、Rx 取目的（两端 IP 都不属宿主，非宿主那端就是设备）
-    const uint8_t* devip = tx ? f.sip : f.dip;
-    if (!devip) return;
-    uint8_t key[16]; NdisAddrKey(devip, f.ip6, key);
+    // 槽位键 = 设备侧二层地址：Tx 帧的 SA、Rx 帧的 DA。不按 IP 分槽：一台虚拟机有 IPv4 + 若干 IPv6
+    // 地址，按 IP 分会裂成多条，且只收不发 / 内核代发（PID=0）的地址永远学不到 pid
+    // （2026-12-29 实测：一台 VM 裂成 1 条 vmware-vmx + 4 条「桥接设备」）。
+    const uint8_t* devmac = tx ? f.sa : f.da;
+    if (!devmac) return;
+    uint8_t key[16]; NdisMacKey(devmac, key);
     Dev* d = FindOrCreateDev(key);
     if (!d) return;
-    if (tx ? f.sa : f.da) memcpy(d->oui_mac, tx ? f.sa : f.da, 6);
     (tx ? d->tx_win : d->rx_win).fetch_add(size, std::memory_order_relaxed);
     d->last_seen_win.store(m_win_seq.load(std::memory_order_relaxed), std::memory_order_relaxed);
     m_ev_other.fetch_add(1, std::memory_order_relaxed);
+    // 记设备最近一次发包的源 IP（只给伪条目 tooltip 用），地址族变了才写一次；IPv4 优先
+    if (tx && f.sip) {
+        const uint8_t kind = f.ip6 ? 6 : 4;
+        uint8_t cur = d->ip_kind.load(std::memory_order_relaxed);
+        if (cur != kind && !(cur == 4 && kind == 6) &&
+            d->ip_kind.compare_exchange_weak(cur, kind, std::memory_order_relaxed)) {
+            d->ip_seq.fetch_add(1, std::memory_order_release);          // 奇数 = 写入中
+            memcpy(d->last_ip, f.sip, f.ip6 ? 16 : 4);
+            d->ip_seq.fetch_add(1, std::memory_order_release);
+        }
+    }
     // Tx 事件的 ProcessId = 发送方 VM 进程（2026-12-29 vmware-vmx.exe 实测）；每设备每秒最多校验一次
     DWORD pid = rec->EventHeader.ProcessId;
     if (tx && pid > 4 && d->pid.load(std::memory_order_relaxed) != pid) {
@@ -489,6 +506,17 @@ void NdisCapture::OnEvent(PEVENT_RECORD rec) {
 std::vector<ProcTraffic> NdisCapture::GetStats() {
     std::vector<ProcTraffic> out;
     if (!m_running.load()) return out;
+    NetInfo* net = m_net.load(std::memory_order_acquire);
+    bool host_mac[kMaxDevs] = {};
+    if (net) {
+        const size_t n = net->macs.size() / 6;
+        const uint8_t* macs = net->macs.data();
+        for (size_t i = 0; i < kMaxDevs; i++) {
+            if (!m_devs[i].used.load(std::memory_order_relaxed)) continue;
+            for (size_t j = 0; j < n; j++)
+                if (memcmp(macs + j * 6, m_devs[i].key, 6) == 0) { host_mac[i] = true; break; }
+        }
+    }
     uint32_t seq = m_win_seq.load(std::memory_order_acquire);
     if (seq != 0 && seq != m_consumed_win) {
         const bool bad = (m_win_invalid.load(std::memory_order_acquire) == seq);
@@ -508,7 +536,8 @@ std::vector<ProcTraffic> NdisCapture::GetStats() {
         }
         m_consumed_win = seq;
     }
-    for (auto& d : m_devs) {
+    for (size_t i = 0; i < kMaxDevs; i++) {
+        auto& d = m_devs[i];
         if (!d.used.load(std::memory_order_acquire)) continue;
         if (d.idle_windows > kIdleWindowsMax) continue;
         DWORD pid = d.pid.load(std::memory_order_acquire);
@@ -524,7 +553,7 @@ std::vector<ProcTraffic> NdisCapture::GetStats() {
             e.name = ProcName(pid);
             e.exe_path = ProcPath(pid);
         } else {
-            e.name = NdisDeviceTypeName(d.oui_mac);
+            e.name = NdisDeviceTypeName(d.key, host_mac[i]);
         }
         e.bytes_sent = d.cum_tx; e.bytes_recv = d.cum_rx;
         e.speed_up = d.ema_tx; e.speed_down = d.ema_rx;
@@ -538,16 +567,18 @@ std::wstring NdisCapture::PseudoIpText(DWORD pid) {
     for (auto& d : m_devs) {
         if (!d.used.load(std::memory_order_acquire) || d.pid.load(std::memory_order_acquire) != 0) continue;
         if (NdisPseudoPid(d.key) != pid) continue;
+        uint32_t s1 = d.ip_seq.load(std::memory_order_acquire);
+        if ((s1 & 1) || s1 == 0) return std::wstring();
+        const uint8_t kind = d.ip_kind.load(std::memory_order_relaxed);
         wchar_t buf[64] = L"";
-        const uint8_t* k = d.key;
-        const bool v4 = memcmp(k, kV4MappedPrefix, 12) == 0;
-        if (v4) {
-            IN_ADDR ia; memcpy(&ia, k + 12, 4);
+        if (kind == 4) {
+            IN_ADDR ia; memcpy(&ia, d.last_ip, 4);
             InetNtopW(AF_INET, &ia, buf, 64);
         } else {
-            IN6_ADDR i6; memcpy(&i6, k, 16);
+            IN6_ADDR i6; memcpy(&i6, d.last_ip, 16);
             InetNtopW(AF_INET6, &i6, buf, 64);
         }
+        if (d.ip_seq.load(std::memory_order_acquire) != s1) return std::wstring();
         return buf;
     }
     return std::wstring();

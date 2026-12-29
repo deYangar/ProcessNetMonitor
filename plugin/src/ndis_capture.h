@@ -53,10 +53,11 @@ NdisVerdict NdisClassifyFrame(const uint8_t* frag, uint32_t len, bool tx, NdisFr
                               const uint8_t* host_v6, uint32_t n_v6);
 // 兜底伪条目的 pid：非 4 倍数（Windows 真实 PID 恒为 4 的倍数），范围 0x7E000001~0x7EFFFFFD。
 DWORD NdisPseudoPid(const uint8_t* key16);
-// IP → 16 字节槽位键（IPv4 存成 v4-mapped）
-void NdisAddrKey(const uint8_t* ip, bool ip6, uint8_t out16[16]);
-// OUI → 设备类型名（i18n），未知返回「桥接设备」。
-const wchar_t* NdisDeviceTypeName(const uint8_t* mac);
+// 设备侧 MAC → 16 字节槽位键（MAC 占前 6 字节，其余补 0）
+void NdisMacKey(const uint8_t* mac6, uint8_t out16[16]);
+// 设备类型名（i18n）：host_mac = 该地址是宿主物理网卡自己的 MAC（无线桥接下 VMware 把虚拟机 MAC
+// 改写成它）→「虚拟机 (无线桥接)」；否则按 OUI 查虚拟化厂商，未知返回「桥接设备」。
+const wchar_t* NdisDeviceTypeName(const uint8_t* mac, bool host_mac);
 
 class NdisCapture {
 public:
@@ -93,8 +94,15 @@ private:
         std::atomic<DWORD> pid{ 0 };                        // 0 = 未学到 → 伪条目
         std::atomic<ULONGLONG> pid_chk{ 0 };                // 上次 OpenProcess 校验时刻
         std::atomic<uint32_t> last_seen_win{ 0 };           // 最近有流量的窗口序号（淘汰用）
-        uint8_t key[16] = { 0 };                            // 槽位键 = 对端 IP（v4-mapped / v6），分配后不变
-        uint8_t oui_mac[6] = { 0, 0, 0, 0, 0, 0 };          // 最近一帧里桥接设备一侧的 MAC（伪条目起名用）
+        // 槽位键 = 设备侧二层地址（Tx 帧的 SA / Rx 帧的 DA），分配后不变。一台设备一个槽，
+        // 不管它有几个 IP；无线桥接下所有虚拟机帧的这个地址都是宿主 MAC，宿主自己的帧已被判为
+        // Host 不进槽，所以剩下的就是桥接流量。
+        uint8_t key[16] = { 0 };
+        // 设备最近一次发包的源 IP（伪条目 tooltip 副行用；IPv4 优先）。回调线程写、统计线程读，
+        // 序号锁：奇数 = 写入中。
+        std::atomic<uint32_t> ip_seq{ 0 };
+        std::atomic<uint8_t> ip_kind{ 0 };                    // 0 = 无 / 4 = IPv4 / 6 = IPv6
+        uint8_t last_ip[16] = { 0 };
         // ---- 统计线程独占 ----
         uint64_t cum_tx = 0, cum_rx = 0;
         double ema_tx = 0, ema_rx = 0;
@@ -108,6 +116,7 @@ private:
         std::vector<uint32_t> ifidx;        // 硬件接口 IfIndex（≤16，线性查）
         std::vector<uint32_t> v4;           // 宿主单播 IPv4，排序
         std::vector<uint8_t> v6;            // 宿主单播 IPv6（16 字节/条），排序
+        std::vector<uint8_t> macs;          // 宿主硬件网卡当前 MAC（6 字节/条）
     };
 
     void ConsumerLoop();

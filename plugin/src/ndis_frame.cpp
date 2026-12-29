@@ -86,8 +86,8 @@ DWORD NdisPseudoPid(const uint8_t* key) {
     return 0x7E000001u + (h & 0x00FFFFFCu);
 }
 
-// 地址键：IPv4 以 v4-mapped 形式存 16 字节，IPv6 原样
-void NdisAddrKey(const uint8_t* ip, bool ip6, uint8_t out16[16]) {
-    if (ip6) memcpy(out16, ip, 16);
-    else { memset(out16, 0, 10); out16[10] = 0xFF; out16[11] = 0xFF; memcpy(out16 + 12, ip, 4); }
+// 槽位键：设备侧 MAC 占前 6 字节，其余补 0
+void NdisMacKey(const uint8_t* mac6, uint8_t out16[16]) {
+    memset(out16, 0, 16);
+    memcpy(out16, mac6, 6);
 }
