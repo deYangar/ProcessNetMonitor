@@ -968,7 +968,8 @@ void CProcessNetPlugin::MergeNdisEntries(std::vector<ProcTraffic>& stats) {
 void CProcessNetPlugin::SyncNdisEnvStatus() {
     wchar_t buf[64];
     if (m_ndis.IsRunning()) {
-        swprintf_s(buf, 64, L"sampling p=%dms w=%dms", NdisCapture::PeriodMs(), NdisCapture::WindowMs());
+        if (NdisCapture::WindowMs() >= NdisCapture::PeriodMs()) swprintf_s(buf, 64, L"continuous");
+        else swprintf_s(buf, 64, L"sampling p=%dms w=%dms", NdisCapture::PeriodMs(), NdisCapture::WindowMs());
     } else {
         swprintf_s(buf, 64, L"off reason=%lu", (unsigned long)m_ndis.DisableReason());
     }

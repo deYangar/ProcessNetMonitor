@@ -15,7 +15,7 @@
 // MAC 分不出设备；IP 是 VM 自己的。学不到 pid 的 IP 落伪条目。
 //
 // 开销：事件流与网卡包速率 1:1、字节量约为流量的 1.2 倍，不能常驻全开。默认采样
-// 模式：每 period 毫秒开窗 window 毫秒（Enable/DisableTraceEx2），速率按窗口
+// 模式：每 period 毫秒开窗 window 毫秒（EnableTraceEx2 / DisableTrace），速率按窗口
 // 折算；截断过滤器可用时常驻（Continuous=true），速率即真实累计。
 // 会话 PnmNdisCapture 与 EtwCapture 的 PnmNetTrace 完全独立。
 // ============================================================
@@ -122,7 +122,8 @@ private:
     std::wstring ProcName(DWORD pid);
     std::wstring ProcPath(DWORD pid);
     ULONG QueryLost();
-    void PublishWindow(DWORD win_ms);                       // 窗口线程：*_win → *_last，seq++
+    void PublishWindow(DWORD win_ms, uint64_t ev_all);      // 窗口线程：*_win → *_last，seq++
+    std::atomic<uint64_t> m_win_start{ 0 }, m_win_end{ 0 };   // 采样窗口 [start, end)（QPC），回调按事件时间戳判归属
 
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_stop{ false };
@@ -137,11 +138,14 @@ private:
     static std::atomic<bool> s_enabled;
     static std::atomic<int> s_period_ms, s_window_ms;
     static std::atomic<bool> s_continuous;
-    // provider 不出事件（连续 kSilentWindows 个窗口事件计数不增长）→ 支路关闭
-    static const uint32_t kSilentWindows = 10;
+    // 启动后连续 kSilentWindows 个窗口（约 40 s，含 2.5 s 激活延迟）一个事件都没有 → 支路关闭。
+    // 只在见过事件之前判：空闲机器没流量是正常的，不能当故障。
+    static const uint32_t kSilentWindows = 20;
 
     // ---- 回调计数（原子，日志用）----
-    std::atomic<uint64_t> m_ev_total{ 0 };          // 到达回调的 1001 事件
+    std::atomic<uint64_t> m_ev_total{ 0 };          // 到达回调的 1001 事件（全量，不受门控影响）
+    std::atomic<uint64_t> m_ev_kept{ 0 };           // 其中落在开窗期内的（真正解析的）
+    bool m_seen_events = false;                     // 窗口线程：启动后见过事件，之后不再做 silent 判定
     std::atomic<uint64_t> m_ev_other{ 0 };          // 计入 other 的包
     std::atomic<uint64_t> m_host_tx{ 0 }, m_host_rx{ 0 };
     std::atomic<uint64_t> m_drop_if{ 0 }, m_drop_mc{ 0 }, m_drop_parse{ 0 };

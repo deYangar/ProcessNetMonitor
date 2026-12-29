@@ -1579,7 +1579,7 @@ void CDetailWindow::LoadSettings() {
             }
         }
     }
-    // Parse ndis_enabled / ndis_period_ms / ndis_window_ms (NDIS 支路；默认 开 / 2000 / 200)
+    // Parse ndis_enabled / ndis_period_ms / ndis_window_ms (NDIS 支路；默认 开 / 2000 / 2000 = 常开)
     {
         size_t pos = json.find("\"ndis_enabled\"");
         if (pos != std::string::npos) {
@@ -1602,7 +1602,7 @@ void CDetailWindow::LoadSettings() {
             pos = json.find(':', pos);
             if (pos != std::string::npos) {
                 int v = atoi(json.c_str() + pos + 1);
-                if (v >= 50 && v <= m_ndis_period_ms) m_ndis_window_ms = v;
+                if (v >= 50 && v <= 60000) m_ndis_window_ms = v;
             }
         }
     }

@@ -29,14 +29,20 @@ static const UCHAR kLevel = 5;
 // 支路关闭原因码（DisableReason）：Win32 错误码之外的自定义区间
 static const ULONG kReasonDisabled = 0xE0000001;   // 设置里关了
 static const ULONG kReasonOs       = 0xE0000002;   // Win10 之前：provider 行为未验证，默认关
-static const ULONG kReasonApi      = 0xE0000003;   // EnableTraceEx2 / DisableTraceEx2 取不到
+static const ULONG kReasonApi      = 0xE0000003;   // EnableTraceEx2 取不到
 static const ULONG kReasonSilent   = 0xE0000004;   // provider 连续 10 个窗口不出事件
 
 static const uint8_t kV4MappedPrefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
 
+static LONGLONG s_qpc_freq = 1;        // QueryPerformanceFrequency，Start 时取一次
+
+// 常开模式的速率窗口（毫秒）：1 秒，与 TM 本体的监控跨度一致
+static const DWORD kContWindowMs = 1000;
+
 typedef ULONG (WINAPI *PFN_EnableTraceEx2)(TRACEHANDLE, LPCGUID, ULONG, UCHAR, ULONGLONG, ULONGLONG, ULONG,
                                             PENABLE_TRACE_PARAMETERS);
-typedef ULONG (WINAPI *PFN_DisableTraceEx2)(TRACEHANDLE, LPCGUID, ULONG, ULONG);
+// 禁用 provider 没有独立函数：就是 EnableTraceEx2 传 EVENT_CONTROL_CODE_DISABLE_PROVIDER（advapi32 导出表里
+// 只有 EnableTrace / EnableTraceEx / EnableTraceEx2，2026-12-29 实测 DisableTrace / DisableTraceEx2 都取不到）
 
 NdisCapture* NdisCapture::s_self = nullptr;
 std::atomic<bool> NdisCapture::s_enabled{ true };
@@ -44,11 +50,15 @@ std::atomic<int> NdisCapture::s_period_ms{ 2000 };
 std::atomic<int> NdisCapture::s_window_ms{ 200 };
 std::atomic<bool> NdisCapture::s_continuous{ false };
 
+// 默认常开：window_ms >= period_ms 即常开（速率按 1 秒窗口算，与 TM 口径一致）。采样模式
+// （window < period）只省用户态解析、不省内核 ETW 开销，实测 CPU 0.85% vs 常开 0.77%，还带来
+// ±40% 抖动和 Tx 样本不足导致的伪条目，仅作调试选项保留。
 void NdisCapture::SetConfig(bool enabled, int period_ms, int window_ms, bool continuous) {
     s_enabled.store(enabled);
     if (period_ms >= 500 && period_ms <= 60000) s_period_ms.store(period_ms);
-    if (window_ms >= 50 && window_ms <= period_ms) s_window_ms.store(window_ms);
-    s_continuous.store(continuous);
+    const int period = s_period_ms.load();
+    if (window_ms >= 50 && window_ms <= period) s_window_ms.store(window_ms);
+    s_continuous.store(continuous || s_window_ms.load() >= period);
 }
 
 // ============================================================
@@ -97,15 +107,19 @@ bool NdisCapture::Start() {
     if (!s_enabled.load()) { m_reason.store(kReasonDisabled); return false; }
     DWORD build = 0;
     if (!PNM_GetOSBuild(build) || build < 10240) { m_reason.store(kReasonOs); return false; }
-    HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+    // 动态取（Win7 兼容铁律：不新增静态导入）。用 LoadLibrary 而不是 GetModuleHandle：进程里
+    // 不一定已经加载了 advapi32（StartTraceW 等经 API set 可能解析到 sechost），harness 实测
+    // GetModuleHandle 为空。
+    HMODULE adv = LoadLibraryW(L"advapi32.dll");
     auto enable = adv ? (PFN_EnableTraceEx2)GetProcAddress(adv, "EnableTraceEx2") : nullptr;
-    auto disable = adv ? (PFN_DisableTraceEx2)GetProcAddress(adv, "DisableTraceEx2") : nullptr;
-    if (!enable || !disable) { m_reason.store(kReasonApi); return false; }
+    if (!enable) { m_reason.store(kReasonApi); return false; }
 
     s_self = this;
     m_stop = false;
     m_reason.store(0);
-    m_ev_total.store(0); m_ev_other.store(0); m_host_tx.store(0); m_host_rx.store(0);
+    LARGE_INTEGER qf; QueryPerformanceFrequency(&qf); s_qpc_freq = qf.QuadPart ? qf.QuadPart : 1;
+    m_ev_total.store(0); m_ev_kept.store(0); m_ev_other.store(0); m_host_tx.store(0); m_host_rx.store(0);
+    m_win_start = 0; m_win_end = 0; m_seen_events = false;
     m_drop_if.store(0); m_drop_mc.store(0); m_drop_parse.store(0);
     for (auto& l : m_lay) l.store(0);
     m_off_ifidx = m_off_size = m_off_frag = -1;
@@ -151,7 +165,7 @@ bool NdisCapture::Start() {
         return false;
     }
     m_running = true;
-    LogLine(L"ndis start mode=%ls period=%d window=%d kw=%016llx bufsz=%d min=%d max=%d", 
+    LogLine(L"ndis start mode=%ls period=%d window=%d kw=%016llx bufsz=%d min=%d max=%d",
             s_continuous.load() ? L"continuous" : L"sampling", s_period_ms.load(), s_window_ms.load(),
             kKeywordBoth, 256, 128, 256);
     return true;
@@ -178,7 +192,7 @@ void NdisCapture::StopCore() {
     if (!m_running && !m_window.joinable() && !m_consumer.joinable()) return;
     m_stop = true;
     if (m_wake) SetEvent(m_wake);
-    // 窗口线程退出前会 DisableTraceEx2
+    // 窗口线程退出前会关掉 provider
     if (m_window.joinable()) {
         try { m_window.join(); } catch (...) { m_window.detach(); }
     }
@@ -203,7 +217,8 @@ void NdisCapture::ConsumerLoop() {
     EVENT_TRACE_LOGFILEW lf;
     memset(&lf, 0, sizeof(lf));
     lf.LoggerName = const_cast<LPWSTR>(kSessionName);
-    lf.ProcessTraceMode = EVENT_TRACE_REAL_TIME_MODE | PROCESS_TRACE_MODE_EVENT_RECORD;
+    // 原始 QPC 时间戳：采样门控按事件自带的时间戳判归属，不能让 ProcessTrace 换算成系统时间
+    lf.ProcessTraceMode = EVENT_TRACE_REAL_TIME_MODE | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     lf.EventRecordCallback = &Callback;
     TRACEHANDLE h = OpenTraceW(&lf);
     if (h == INVALID_PROCESSTRACE_HANDLE) {
@@ -214,40 +229,57 @@ void NdisCapture::ConsumerLoop() {
         return;
     }
     m_consumer_handle = h;
-    ProcessTrace(&h, 1, nullptr, nullptr);    // 会话 STOP 后返回
+    ULONG prc = ProcessTrace(&h, 1, nullptr, nullptr);    // 会话 STOP 后返回
+    LogLine(L"ndis consumer exit rc=%lu", prc);
 }
 
-// 窗口线程：采样模式下周期开关 provider；常驻模式只开一次。每轮结束把 *_win 结转进 *_last。
+// 窗口线程：provider 只 Enable 一次、常开；采样模式靠 m_window_open 门控回调（关窗期间回调
+// 做一次原子读就返回）。为什么不用 Enable/Disable 开关窗：NDIS provider 从 Enable 到真正出
+// 事件有约 2 秒激活延迟（探针与 harness 时间线一致：t=1 ev=0、t=2 ev=0、t=3 才有），200 ms
+// 的窗口每次都在激活前被关掉，14 秒只采到 98 个事件（2026-12-29 harness 实测）；常开同场景
+// 201,735 个。代价是内核侧写 ETW 事件的开销省不掉，只剩解析开销。
 void NdisCapture::WindowLoop() {
-    HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+    HMODULE adv = LoadLibraryW(L"advapi32.dll");
     auto enable = adv ? (PFN_EnableTraceEx2)GetProcAddress(adv, "EnableTraceEx2") : nullptr;
-    auto disable = adv ? (PFN_DisableTraceEx2)GetProcAddress(adv, "DisableTraceEx2") : nullptr;
-    if (!enable || !disable) { m_reason.store(kReasonApi); m_stop = true; return; }
-    bool opened = false;
+    if (!enable) { m_reason.store(kReasonApi); m_stop = true; return; }
+    RefreshNetInfo();     // 首个窗口前地址集合必须就位
+    ULONG er = enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, kLevel, kKeywordBoth, 0, 0, nullptr);
+    if (er != ERROR_SUCCESS) { m_reason.store(er); m_stop = true; LogLine(L"ndis enable failed %lu", er); return; }
+    // 激活延迟：provider 要 ~2 秒才开始出事件，silent 判定从这之后起算
+    if (WaitForSingleObject(m_wake, 2500) == WAIT_OBJECT_0) { enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, nullptr); return; }
+    m_ev_at_win = m_ev_total.load(std::memory_order_relaxed);
     while (!m_stop.load()) {
         if (GetTickCount64() - m_net_refresh_tick > 10000) RefreshNetInfo();
-        if (!opened) {
-            ULONG er = enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, kLevel, kKeywordBoth, 0, 0, nullptr);
-            if (er != ERROR_SUCCESS) { m_reason.store(er); m_stop = true; break; }
-            opened = true;
+        const bool cont = s_continuous.load();
+        const ULONGLONG t0 = GetTickCount64();
+        LARGE_INTEGER q0;
+        QueryPerformanceCounter(&q0);
+        const DWORD tau = (DWORD)(cont ? kContWindowMs : s_window_ms.load());
+        if (cont) {
+            // 常开：全通过。事件 flush 到消费者有 ≤1 s 延迟，按时间戳卡 [start,end) 会把上一窗尾段的全拒掉
+            // （h16 实测 kept=0）；每秒结算一次拿到的是最近 flush 到达的字节，累计精确、速率只滞后 ≤1 s
+            m_win_start.store(0, std::memory_order_release);
+            m_win_end.store(UINT64_MAX, std::memory_order_release);
+        } else {
+            m_win_start.store(q0.QuadPart, std::memory_order_release);
+            m_win_end.store(q0.QuadPart + s_qpc_freq * tau / 1000, std::memory_order_release);
         }
-        ULONGLONG t0 = GetTickCount64();
-        DWORD tau = (DWORD)(s_continuous.load() ? s_period_ms.load() : s_window_ms.load());
         if (WaitForSingleObject(m_wake, tau) == WAIT_OBJECT_0) break;
-        if (!s_continuous.load()) {
-            disable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0);
-            // 尾巴：FlushTimer(100ms) 内到达的事件算进本窗
-            if (WaitForSingleObject(m_wake, 150) == WAIT_OBJECT_0) break;
-        }
-        ULONGLONG t1 = GetTickCount64();
-        PublishWindow((DWORD)(t1 - t0));
-        DWORD rest = s_continuous.load() ? 0 : (DWORD)s_period_ms.load() - (DWORD)(t1 - t0);
+        // FlushTimer 单位是秒：窗口里的事件最迟 1 秒后才会 flush 到消费者，等够再结算，否则 *_win 还没加完
+        if (!cont && WaitForSingleObject(m_wake, 1200) == WAIT_OBJECT_0) break;
+        const ULONGLONG t1 = GetTickCount64();
+        PublishWindow(tau, m_ev_total.load(std::memory_order_relaxed));
+        // 常开：窗口首尾相接，不等；采样：等满一个周期（负数截断成巨大的 DWORD 会卡死，h15 实测）
+        const LONGLONG rest_i = cont ? 0 : (LONGLONG)s_period_ms.load() - (LONGLONG)(t1 - t0);
+        DWORD rest = rest_i > 0 ? (DWORD)rest_i : 0;
         if (rest > 0 && WaitForSingleObject(m_wake, rest) == WAIT_OBJECT_0) break;
     }
-    if (opened) disable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0);
+    m_win_end = 0;
+    enable(m_session, &kProviderGuid, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, nullptr);
+    LogLine(L"ndis window thread exit: stop=%d reason=%lu wins=%u", (int)m_stop.load(), (unsigned long)m_reason.load(), m_win_seq.load());
 }
 
-void NdisCapture::PublishWindow(DWORD win_ms) {
+void NdisCapture::PublishWindow(DWORD win_ms, uint64_t ev_all) {
     uint64_t any = 0;
     size_t devs = 0;
     for (auto& d : m_devs) {
@@ -268,21 +300,21 @@ void NdisCapture::PublishWindow(DWORD win_ms) {
         LogLine(L"ndis win %u lost=%u (window discarded)", seq, lost - m_last_lost);
     }
     m_last_lost = lost;
-    // provider 不出事件：连续 10 个窗口连 host 流量都没有 → 支路关闭（系统上没有这个 provider）
-    if (any == 0 && m_ev_total.load(std::memory_order_relaxed) == m_ev_at_win.load(std::memory_order_relaxed)) {
-        if (++m_silent_windows >= kSilentWindows) { m_reason.store(kReasonSilent); m_stop = true; LogLine(L"ndis silent: provider emitted nothing, giving up"); }
-    } else {
-        m_silent_windows = 0;
+    if (ev_all > 0) m_seen_events = true;
+    else if (!m_seen_events && ++m_silent_windows >= kSilentWindows) {
+        m_reason.store(kReasonSilent); m_stop = true;
+        LogLine(L"ndis silent: provider emitted nothing in 40 s, giving up");
     }
-    m_ev_at_win = m_ev_total.load(std::memory_order_relaxed);
     m_win_seq.store(seq, std::memory_order_release);
     ULONGLONG now = GetTickCount64();
     if (now - m_last_log_tick >= 5000) {
         m_last_log_tick = now;
-        LogLine(L"ndis win=%u %ums host_tx=%llu host_rx=%llu other_pk=%llu devs=%zu lost=%u ev=%llu lay(11/eth/snap)=%u/%u/%u drop(if/mc/parse)=%llu/%llu/%llu",
-                seq, win_ms, m_host_tx.load(), m_host_rx.load(), m_ev_other.load(), devs, lost,
-                m_ev_total.load(), m_lay[0].load(), m_lay[1].load(), m_lay[2].load(),
-                m_drop_if.load(), m_drop_mc.load(), m_drop_parse.load());
+        LogLine(L"ndis win=%u %ums ev=%llu kept=%llu host_tx=%llu host_rx=%llu other_pk=%llu devs=%zu lost=%u lay(11/eth/snap)=%u/%u/%u drop(if/mc/parse)=%llu/%llu/%llu",
+                seq, win_ms, (unsigned long long)ev_all, (unsigned long long)m_ev_kept.load(),
+                (unsigned long long)m_host_tx.load(), (unsigned long long)m_host_rx.load(),
+                (unsigned long long)m_ev_other.load(), devs, lost,
+                m_lay[0].load(), m_lay[1].load(), m_lay[2].load(),
+                (unsigned long long)m_drop_if.load(), (unsigned long long)m_drop_mc.load(), (unsigned long long)m_drop_parse.load());
     }
 }
 
@@ -402,7 +434,12 @@ NdisCapture::NdisCapture::Dev* NdisCapture::FindOrCreateDev(const uint8_t* key16
 void NdisCapture::OnEvent(PEVENT_RECORD rec) {
     const auto& ed = rec->EventHeader.EventDescriptor;
     if (ed.Id != 1001) return;                       // 1002 元数据 / 1014 MediaType 直接丢
-    m_ev_total.fetch_add(1, std::memory_order_relaxed);
+    m_ev_total.fetch_add(1, std::memory_order_relaxed);      // 全量 1001 计数（silent 判定用，不受门控影响）
+    // 采样门控按事件时间戳：不在 [win_start, win_end) 里就到此为止（两次原子读 + 一次比较，没有解析）。
+    // 不能按回调到达时间判：实时会话 FlushTimer 单位是秒，事件最迟 1 秒后才送到消费者
+    const uint64_t ts = rec->EventHeader.TimeStamp.QuadPart;
+    if (ts < m_win_start.load(std::memory_order_acquire) || ts >= m_win_end.load(std::memory_order_acquire)) return;
+    m_ev_kept.fetch_add(1, std::memory_order_relaxed);
     if (m_off_frag < 0 && !ResolveOffsets(rec)) return;
     const BYTE* ud = static_cast<const BYTE*>(rec->UserData);
     const USHORT ulen = rec->UserDataLength;
