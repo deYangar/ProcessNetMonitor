@@ -265,7 +265,7 @@ static void ApplyCrashDump(bool enabled, HWND hint_parent) {
 
 // 插件版本号（宿主 GetInfo(TMI_VERSION) 与调试日志 ENV 行共用）。测试版的后缀只在 tag 上
 // （v1.20.1-test1），DLL 里保持干净的版本号——与 v1.10.0-test1 / v1.11.0-test2 先例一致。
-static const wchar_t kPluginVersion[] = L"1.20.1";
+static const wchar_t kPluginVersion[] = L"1.21.0";
 
 // One-line status for popup/tooltip when ETW cannot own the kernel session
 static const wchar_t* EtwPopupStatus(const EtwCapture* cap) {
